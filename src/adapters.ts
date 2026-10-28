@@ -1,0 +1,219 @@
+// adapters.ts - the per-engine differences that the scheduler must not know about.
+//
+// Strata and Maya differ in exactly one dimension that matters: Strata can be
+// running with its model unloaded (and offers POST /load and /unload), while
+// Maya's documented control is process-level only - if the unit is up and
+// answering, the model is usable. Everything else is shared.
+import type { EngineConfig } from "./config.ts";
+import { debug, warn } from "./log.ts";
+
+/** Injectable so tests can drive adapters with no network. */
+export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface ProbeResult {
+  /** An HTTP response arrived at all. A refused connection or timeout is false. */
+  reachable: boolean;
+  /** Safe to proxy a request to this engine right now. */
+  loaded: boolean;
+  statusCode: number | null;
+  /** Model name reported by the engine, when it reports one. */
+  modelName: string | null;
+  /** True when the engine answered 401 - the server is up but wants a key. */
+  authRequired: boolean;
+  error?: string;
+}
+
+export type LoadOutcome =
+  | { kind: "loaded" }
+  | { kind: "already-loaded" }
+  | { kind: "unsupported" }
+  | { kind: "error"; message: string };
+
+export type UnloadOutcome =
+  | { kind: "unloaded" }
+  | { kind: "busy" } // Strata answers 409 while a request is in flight
+  | { kind: "unsupported" }
+  | { kind: "error"; message: string };
+
+export interface EngineAdapter {
+  readonly name: string;
+  readonly config: EngineConfig;
+  /**
+   * Auth headers for ANY request the loader makes to this engine, including
+   * proxied client traffic. The engine's key must never come from the client:
+   * the loader authenticates the caller with its own key, then authenticates
+   * itself to the engine with the engine's. Returning headers here keeps the
+   * scheme (Bearer) and the key in one place, and lets a future engine use a
+   * different scheme without touching the HTTP layer.
+   */
+  authHeaders(): Record<string, string>;
+  probe(): Promise<ProbeResult>;
+  requestLoad(): Promise<LoadOutcome>;
+  requestUnload(): Promise<UnloadOutcome>;
+  /** Read an engine's own log tail, for context when it dies. */
+  tailLog(lines: number): Promise<string>;
+}
+
+/** Engine API keys live in the environment, never in the config file. */
+export function resolveApiKey(engine: EngineConfig, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (!engine.apiKeyEnv) return null;
+  const v = env[engine.apiKeyEnv];
+  return v && v.length > 0 ? v : null;
+}
+
+function notReachable(error: string): ProbeResult {
+  return { reachable: false, loaded: false, statusCode: null, modelName: null, authRequired: false, error };
+}
+
+/** Parse a JSON body defensively - engines are not obliged to answer with JSON. */
+async function safeJson(res: Response): Promise<Record<string, unknown> | null> {
+  try {
+    const body = await res.text();
+    return body ? (JSON.parse(body) as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface AdapterDeps {
+  fetchFn: FetchFn;
+  apiKey?: string | null;
+  /**
+   * Budget for a single health probe. Readiness polling calls this repeatedly, so
+   * a wedged engine must cost one short timeout per poll, not a long one; tests
+   * use a small value to stay fast and non-flaky.
+   */
+  probeTimeoutMs?: number;
+}
+
+export const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+
+export function createAdapter(config: EngineConfig, deps: AdapterDeps): EngineAdapter {
+  const apiKey = deps.apiKey !== undefined ? deps.apiKey : resolveApiKey(config);
+  const probeTimeoutMs = deps.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+
+  function headers(extra: Record<string, string> = {}): Record<string, string> {
+    const h = { ...extra };
+    if (apiKey) h["Authorization"] = `Bearer ${apiKey}`;
+    return h;
+  }
+
+  async function call(path: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await deps.fetchFn(config.baseUrl + path, { ...init, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function probe(): Promise<ProbeResult> {
+    let res: Response;
+    try {
+      // Verified on tbr-llm02: Strata's /health needs no key and reports
+      // {status, loaded, model, max_context}. Maya's /health DOES want a key, so
+      // send one when configured; a 401 still proves the server is listening.
+      res = await call(config.health.stateUrl, { method: "GET", headers: headers() }, probeTimeoutMs);
+    } catch (err) {
+      return notReachable((err as Error).message);
+    }
+
+    const authRequired = res.status === 401;
+    if (authRequired) {
+      // Up and answering, just asking for a key. For ready_when=reachable that is
+      // enough; for ready_when=loaded we cannot tell, so report not loaded.
+      return {
+        reachable: true,
+        loaded: false,
+        statusCode: 401,
+        modelName: null,
+        authRequired: true,
+        error: apiKey ? "engine rejected its API key" : "engine requires an API key (set api_key_env)",
+      };
+    }
+    if (!res.ok) {
+      return { reachable: true, loaded: false, statusCode: res.status, modelName: null, authRequired: false };
+    }
+
+    const body = await safeJson(res);
+    if (config.health.readyWhen === "reachable") {
+      // Maya: no model-level state exists, so an answering server is a usable one.
+      return { reachable: true, loaded: true, statusCode: res.status, modelName: null, authRequired: false };
+    }
+
+    // Strata: unit up is not the same as model loaded. Trust the explicit flag,
+    // and fall back to "no flag but 200 on /health" only if the field is absent.
+    const loaded = typeof body?.loaded === "boolean" ? body.loaded : true;
+    const modelName = typeof body?.model === "string" ? body.model : null;
+    return { reachable: true, loaded, statusCode: res.status, modelName, authRequired: false };
+  }
+
+  async function requestLoad(): Promise<LoadOutcome> {
+    if (!config.loadPath) return { kind: "unsupported" };
+    try {
+      const res = await call(config.loadPath, { method: "POST", headers: headers() }, 15_000);
+      if (res.ok) return { kind: "loaded" };
+      const body = await safeJson(res);
+      const detail = typeof body?.error?.message === "string" ? body.error.message : `HTTP ${res.status}`;
+      return { kind: "error", message: detail };
+    } catch (err) {
+      return { kind: "error", message: (err as Error).message };
+    }
+  }
+
+  async function requestUnload(): Promise<UnloadOutcome> {
+    if (!config.unloadPath) return { kind: "unsupported" };
+    try {
+      const res = await call(config.unloadPath, { method: "POST", headers: headers() }, 30_000);
+      if (res.status === 409) {
+        // Documented Strata behaviour: a request is in flight. The scheduler must
+        // wait for its own in-flight count to reach zero, not force-kill.
+        return { kind: "busy" };
+      }
+      if (res.ok) return { kind: "unloaded" };
+      const body = await safeJson(res);
+      const detail = typeof body?.error?.message === "string" ? body.error.message : `HTTP ${res.status}`;
+      return { kind: "error", message: detail };
+    } catch (err) {
+      return { kind: "error", message: (err as Error).message };
+    }
+  }
+
+  async function tailLog(lines: number): Promise<string> {
+    if (!config.logPath) return "";
+    try {
+      const { readFile } = await import("node:fs/promises");
+      const text = await readFile(config.logPath, "utf8");
+      return text.split("\n").slice(-lines).join("\n");
+    } catch (err) {
+      // Engine logs are a diagnostic nicety; never let them break error handling.
+      debug("tailLog failed", { path: config.logPath, error: (err as Error).message });
+      return "";
+    }
+  }
+
+  return {
+    name: config.name,
+    config,
+    authHeaders: () => (apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+    probe,
+    requestLoad,
+    requestUnload,
+    tailLog,
+  };
+}
+
+/** Warn once about a config that will behave oddly, rather than at request time. */
+export function warnOnAdapterGaps(adapters: EngineAdapter[]): void {
+  for (const a of adapters) {
+    if (a.config.health.readyWhen === "loaded" && !a.config.loadPath) {
+      warn("engine expects model-level readiness but defines no load_path", { engine: a.name });
+    }
+    if (a.config.adapter === "strata" && !a.config.apiKeyEnv) {
+      warn("strata engine has no api_key_env; /v1/chat/completions will be rejected upstream", {
+        engine: a.name,
+      });
+    }
+  }
+}

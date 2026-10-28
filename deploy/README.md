@@ -1,0 +1,199 @@
+# Deploying llm-loader on tbr-llm02
+
+Topology B from PLAN.md: the loader is one system service; the engines stay as their
+own system units (`strata.service`, `maya-glm.service`, `maya-ds4.service`) and the
+loader controls them with `systemctl`. systemd keeps the cgroups, the ROCm
+environment and the per-unit journal, and stopping the loader can never kill an
+engine mid-generation because the engines are not in the loader's cgroup.
+
+Everything below runs on the GPU host as a user with sudo. Paths assume the tree is
+installed at `/opt/llm-loader`; change `WorkingDirectory`/`ExecStart` and
+`Documentation` together if you install elsewhere.
+
+## What is in this directory
+
+| File | Installs to | Status |
+|---|---|---|
+| `systemd/llm-loader.service` | `/etc/systemd/system/llm-loader.service` | the loader's own unit |
+| `sudoers.d/llm-loader` | `/etc/sudoers.d/llm-loader` | the grant |
+| `systemd/maya-ds4.service` | reference only | draft, predates the units you created on the host |
+| `systemd/llm-engine@.service` | not installed | superseded template, kept for reference |
+| `systemd/llm-loader.sudoers` | not installed | superseded grant; see the stub for why it was wrong |
+
+The engine units on tbr-llm02 are authoritative - `strata.service`, `maya-glm.service`
+and `maya-ds4.service` already exist there, with engine flags living in each engine's
+own JSON. Do not install the drafts in this directory over them.
+
+## 0. Check the host first
+
+```sh
+bash tools/probe-host.sh > /tmp/host-probe.txt   # node, ports, units, MemAvailable, engine configs
+
+# Node support for .ts files is the single most important line in that output.
+node -v
+```
+
+The loader's entrypoint is TypeScript, and Node supports running `.ts` in three
+stages: not at all before 22.6, only with `--experimental-strip-types` on 22.6-22.17
+and 23.0-23.5, and by default from 22.18.
+
+**tbr-llm02 is in the third stage**: one binary, `/usr/bin/node` at v22.22.1, which
+loads `.ts` unflagged. An earlier `TypeError ERR_UNKNOWN_FILE_EXTENSION` from the unit
+cannot have come from this binary, so treat it as belonging to an older interpreter
+that has since been replaced - if it ever recurs, check what the service actually ran:
+
+```sh
+node -e 'console.log(process.features.typescript)'   # "default" = .ts works unflagged
+```
+
+`bin/llm-loader` exists so the unit is correct for whichever interpreter is present
+and fails with a named version rather than a cryptic extension error; on 22.22.1 it
+takes the plain path and adds nothing.
+
+# The loader only works if the unit names in loader.jsonc match units that exist.
+systemctl list-unit-files 'strata.service' 'maya-glm.service' 'maya-ds4.service'
+systemctl show maya-ds4.service -p LoadState,UnitFileState,MainPID
+```
+
+Expect `LoadState=loaded` and `UnitFileState=disabled` for the two maya units - they
+must **not** be enabled, or they start at boot on their own and take the RAM the
+loader is meant to hand back to Strata. Strata is the one unit that is enabled.
+
+Any value in `loader.example.jsonc` marked `TODO-HOST` must be replaced with what
+that probe actually reports. Do not ship the placeholders.
+
+## 1. Install the tree
+
+```sh
+sudo mkdir -p /opt/llm-loader /etc/llm-loader
+sudo rsync -a --delete --exclude '.agent' --exclude 'node_modules' ./ /opt/llm-loader/
+node --version          # >= 22.6 to run at all; 22.18+ recommended so no flag is needed
+```
+
+No `npm install` and no build step: zero runtime dependencies. `bin/llm-loader` is a
+small POSIX sh launcher that detects the installed Node and adds
+`--experimental-strip-types` only when that version requires it. It exists so the
+systemd unit cannot be wrong about the host's Node - and so an unsupported version
+fails in the journal with a message naming the version, rather than as
+`ERR_UNKNOWN_FILE_EXTENSION`.
+
+## 2. Secrets and config
+
+Engine API keys are read from the environment, never stored in the config file.
+
+```sh
+sudo install -m 600 /dev/null /etc/llm-loader/env
+sudoedit /etc/llm-loader/env        # LOADER_STRATA_API_KEY=...  LOADER_MAYA_API_KEY=...
+sudo install -m 640 loader.example.jsonc /etc/llm-loader/loader.jsonc
+sudoedit /etc/llm-loader/loader.jsonc
+```
+
+Before starting anything, confirm the config parses and the units are the real ones:
+
+```sh
+/opt/llm-loader/bin/llm-loader /etc/llm-loader/loader.jsonc --log-level debug
+```
+
+Use `bin/llm-loader` for every manual run, not `node src/index.ts` - the two are not
+the same command on a host whose Node needs the flag.
+
+`--log-level debug` on the foreground run is deliberate: it prints the engine
+probes, so you can see which engine the loader adopted as resident before it ever
+owns the port.
+
+Port handover: clients keep using **8123**. Strata must move to 8124 in
+`strata-iq3_s.json` before the loader binds 8123, or the first start fails with
+`EADDRINUSE`.
+
+## 3. Sudoers grant
+
+The loader runs unprivileged as `asrrin29` and raises itself per call with
+`sudo -n systemctl ...`. Chosen over polkit because it is one inspectable file and
+needs no session bus - a system service has no login session, which is exactly the
+case polkit handles worst.
+
+```sh
+sudo visudo -cf deploy/sudoers.d/llm-loader          # syntax check, never skip
+sudo install -m 0440 deploy/sudoers.d/llm-loader /etc/sudoers.d/llm-loader
+```
+
+The grant is verb-and-unit specific (`start`/`stop` for the three named units, no
+`NOPASSWD:ALL`, no wildcards). Two details that break silently if changed:
+
+* The loader always passes `--no-pager`, so it is part of the sudoers pattern. A
+  line written as `systemctl start strata.service` will not match, and every engine
+  start fails with "sudo: a password is required".
+* Reads (`systemctl show`) are **not** elevated - any user can query unit state -
+  which is what lets this file stay wildcard-free.
+
+Verify as the service user, not as root:
+
+```sh
+sudo -l -U asrrin29                                   # prints exactly the permitted commands
+sudo -u asrrin29 systemctl --no-pager show strata.service --property=ActiveState
+```
+
+The second command has **no inner `sudo`** on purpose: reads are not elevated, so
+this is the real code path. If you add `sudo` to it, it will fail with "a password
+is required" - not because the grant is broken, but because `show` is deliberately
+not in it. To confirm a mutating verb end to end, run
+`sudo -u asrrin29 sudo -n systemctl --no-pager start maya-glm.service` only when you
+are ready to pay for a real model load, then stop it again.
+
+## 4. The service
+
+```sh
+sudo install -m 644 deploy/systemd/llm-loader.service /etc/systemd/system/llm-loader.service
+sudo systemd-analyze verify /etc/systemd/system/llm-loader.service   # expect no errors
+sudo systemctl daemon-reload
+sudo systemctl enable --now llm-loader
+```
+
+`systemd-analyze verify` is not decoration - it is what caught `StartLimitIntervalSec`
+sitting in `[Service]`, where systemd ignores it and the crash-loop cap does nothing.
+
+Watch it come up:
+
+```sh
+journalctl -u llm-loader -f
+curl -s localhost:8123/health | jq
+curl -s localhost:8123/loader/state | jq
+```
+
+## 5. Smoke test
+
+```sh
+curl -s localhost:8123/v1/models | jq '.data[].id'
+curl -s localhost:8123/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model":"<a cold model>","messages":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
+The second call is the one that matters: it should sit in `warming`, emit SSE
+comment lines while the engine loads, then answer. A cold DeepSeek-class load takes
+minutes; that is expected, and `max_wait_s: 0` means the request waits for it
+rather than returning 503.
+
+Then the dashboard passthrough: `http://<host>:8123/` serves the resident engine's
+UI. Which UI you see depends on which engine holds the GPUs, by design.
+
+## Rolling back
+
+```sh
+sudo systemctl disable --now llm-loader
+```
+
+The engines are independent units, so disabling the loader leaves strata running and
+nothing is orphaned. To restore the pre-loader setup, put port 8123 back in
+`strata-iq3_s.json` and restart `strata.service`.
+
+## Logs
+
+```sh
+journalctl -u llm-loader              # the loader (SyslogIdentifier=llm-loader)
+journalctl -u strata -u maya-ds4      # engines, via systemd
+tail -f ~/Strata/strata-iq3_s.log     # engine's own log file
+```
+
+The loader tails the engine's own log file rather than the journal on a failed
+start, because `setup.sh` only puts its own stdout in the journal - the useful
+lines are in the engine's file.

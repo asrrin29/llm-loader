@@ -1,0 +1,105 @@
+# llm-loader.service - OpenAI-compatible front door for the local inference engines.
+#
+# Install to /etc/systemd/system/llm-loader.service
+# Validate with:  systemd-analyze verify /etc/systemd/system/llm-loader.service
+#
+# Design notes, because each of these lines encodes a decision made in PLAN.md:
+#
+#   * No Requires=/After= on strata.service or the maya units. The loader probes
+#     at startup and ADOPTS whatever is already resident (strata.service starts at
+#     boot; maya-glm/maya-ds4 do not). Ordering it behind an engine would make a
+#     crash loop out of a relationship that is deliberately loose.
+#   * NoNewPrivileges is deliberately NOT set. The loader is unprivileged and
+#     raises itself per-call with `sudo -n systemctl ...` (see the sudoers
+#     snippet). NoNewPrivileges=yes would make every engine start fail.
+#   * ProtectHome=read-only, not tmpfs: the loader tails the engines' own log
+#     files under /home to explain a failed start.
+#   * TimeoutStopSec is long on purpose. On stop the loader drains in-flight
+#     requests (30s grace) then stops the resident engine, and teardown of a
+#     resident MoE is slow. systemd must not SIGKILL that sequence.
+#   * KillMode stays at the default (control-group). The engines are separate
+#     systemd units, not children in this cgroup, so stopping the loader can
+#     never SIGKILL an engine mid-generation.
+
+[Unit]
+Description=llm-loader - OpenAI-compatible loader for local inference engines
+Documentation=file:///opt/llm-loader/PLAN.md
+After=network-online.target
+Wants=network-online.target
+
+# A bad config is a permanent failure; restart anyway to survive transient ones
+# (port briefly held by a dying predecessor), but cap the loop so a typo does not
+# spin forever. These are [Unit] keys - systemd-analyze verify rejects them under
+# [Service] and ignores them there, which would leave the cap silently inert.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+
+# Runs as the same unprivileged user the engine units already run as, so it can
+# read their log files for diagnostics without any extra grants.
+User=asrrin29
+Group=asrrin29
+
+WorkingDirectory=/opt/llm-loader
+# The config path is the loader's only positional argument.
+#
+# Do NOT call `node src/index.ts` directly here. The entrypoint is TypeScript and
+# Node gained a .ts loader in stages: no support before 22.6, opt-in via
+# --experimental-strip-types on 22.6-22.17 and 23.0-23.5, on by default from 22.18.
+# tbr-llm02 currently runs /usr/bin/node v22.22.1, which is in the last group, so a
+# direct node invocation happens to work today - but it hard-codes an assumption
+# about the interpreter into the unit. bin/llm-loader checks the installed version
+# instead, adds the flag only where that version needs it, and on an unsupported
+# version exits with a journal line naming the version it found rather than a
+# cryptic ERR_UNKNOWN_FILE_EXTENSION. That is what made a stale interpreter
+# diagnosable in one line of journal output.
+ExecStart=/opt/llm-loader/bin/llm-loader /etc/llm-loader/loader.jsonc --log-level info
+
+# Engine API keys live here (mode 0600, root-owned), never in the config file.
+EnvironmentFile=/etc/llm-loader/env
+
+# Pin the interpreter if the Node your shell uses is not the one systemd finds.
+# A service gets a short PATH (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
+# /sbin:/bin), so nvm/asdf installs under ~/.nvm or ~/.asdf are invisible to it and
+# `node` resolves to whatever the distro packaged. That mismatch looks like a
+# version paradox - `node -v` says 22.22 while the unit cannot load .ts. Uncomment
+# and set to the absolute path of the interpreter you actually want:
+# Environment=LLM_LOADER_NODE=/usr/local/bin/node
+
+SyslogIdentifier=llm-loader
+
+Restart=on-failure
+RestartSec=10
+
+# Drain + engine teardown can legitimately take minutes.
+TimeoutStopSec=240
+
+# The loader itself is a small HTTP proxy. Bounding its memory keeps a runaway
+# loader from competing with the engines for the resource the whole design is
+# about.
+MemoryHigh=256M
+MemoryMax=384M
+
+# --- sandboxing (nothing here may remove the ability to sudo) -----------------
+NoNewPrivileges=no
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_LOCAL
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+# RestrictSUIDSGID is deliberately NOT set: /usr/bin/sudo is a setuid binary and
+# the loader must be able to exec it.
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

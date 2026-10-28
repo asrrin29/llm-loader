@@ -1,0 +1,53 @@
+# maya-ds4.service - Project Maya engine, DeepSeek-V4.1-Flash  [DRAFT]
+#
+# Deliberately the same shape as the existing strata.service, with only the
+# safety-relevant lines added. Model flags, ports, GPU selection and engine env
+# live in maya's own config JSON (as they do in strata-iq3_s.json) - not here.
+#
+# Install: sudo cp maya-ds4.service /etc/systemd/system/
+#          sudo systemctl daemon-reload
+#          systemctl status maya-ds4            # do NOT enable: see [Install]
+# Verify:  systemd-analyze verify /etc/systemd/system/maya-ds4.service
+
+[Unit]
+Description=Project Maya engine (deepseek-v4.1-flash)
+After=network.target
+# A failed load here means out-of-RAM, not bad luck. Two tries per 10 min, then
+# leave the unit failed so the loader can report it instead of thrashing 60 GB.
+StartLimitIntervalSec=600
+StartLimitBurst=2
+
+[Service]
+Type=simple
+User=asrrin29
+# maya.sh cds to its own directory and maya.py resolves maya-*.json + build-hip/
+# relative to cwd. Mandatory, not cosmetic.
+WorkingDirectory=/mnt/ollama_storage/project-maya
+
+# Refuse to start on an incomplete install. A service can never answer maya.sh's
+# first-run prompts (venv build, engine compile, "download the model?"), so it
+# would hang until TimeoutStartSec. Fail fast with a journal message instead.
+# (scripts/maya-preflight does not exist yet - it is proposed in docs/maya-as-a-service.md.)
+ExecStartPre=/mnt/ollama_storage/project-maya/scripts/maya-preflight
+
+# Confirm the flag spelling with `./maya.sh --help` on the host before enabling.
+# Bind loopback explicitly: Maya's default is 0.0.0.0, and 8080 is owned by a
+# foreign service on this box, so never inherit a default here.
+# TODO: replace --config/--port with the flags this build actually accepts.
+ExecStart=/mnt/ollama_storage/project-maya/maya.sh --config maya-ds4-hip.json --host 127.0.0.1 --port 8125
+
+# The engine is a process tree (Strata's serve.py spawns engine children; assume
+# the same here). Take the whole cgroup down on stop.
+KillMode=control-group
+# Teardown of a resident MoE is slow; the loader drains first, but give it room.
+TimeoutStopSec=120
+
+# Differs from strata.service on purpose. Restart=on-failure would bring this
+# engine back on its own and re-grab the RAM the loader just released for Strata
+# - the loader is the supervisor of engine lifetimes, not systemd.
+Restart=no
+
+[Install]
+# Intentionally absent. An enabled engine unit starts at boot by itself and
+# defeats the loader's purpose. Strata is the one exception, because it is the
+# pinned home engine - its existing WantedBy=multi-user.target is correct.

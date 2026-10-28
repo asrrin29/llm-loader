@@ -1,0 +1,143 @@
+
+## 2026-10-28T11:58:37Z
+
+- action: plan written to PLAN.md; verified Node 22 runs .ts directly (type stripping on) and ships fetch; confirmed via upstream docs that Strata has in-server load/unload control while Maya is process-level only
+- next: get answers to PLAN.md section 9 (port owner, lifecycle owner, stack), then curl the real engine endpoints on the Ubuntu host (T03)
+
+## 2026-10-28T11:58:37Z
+
+- action: checkpoint (before any code)
+
+## 2026-10-28T12:05:09Z
+
+- action: ratified Q1-Q3 (loader owns 8123 / engines 8124-8126; engines as systemd templated units driven by systemctl; Node 22 + TS zero deps). Probed this container: no /dev/kfd or /dev/dri, no GPU tools, no strata/maya install, nothing on 8123/8080, systemctl reports offline - so the GPU host is elsewhere and both the engines and systemd integration must be faked for local tests.
+- next: answer remaining questions (Maya granularity, idle/switch policy, git host), then write loader.config.jsonc and the fake-engine harness
+
+## 2026-10-28T12:05:44Z
+
+- action: closed T01: user chose: loader binds 127.0.0.1:8123; engines move to 8124 (strata) / 8125 (maya-deepseek) / 8126 (maya-glm)
+
+## 2026-10-28T12:05:45Z
+
+- action: closed T04: user chose Node 22 + TypeScript, zero runtime deps; verified node runs .ts with no build step and ships fetch
+
+## 2026-10-28T12:12:44Z
+
+- action: closed T05: user chose GitHub (open source); README will note engines are third-party MIT projects
+
+## 2026-10-28T12:12:44Z
+
+- action: closed T06: ratified: no idle eviction of the home engine; Strata pinned as 'home'; guests idle-evict and hand memory back to home. Cold policy: always wait, no 503-on-timeout (config ceiling available, default none)
+
+## 2026-10-28T12:15:16Z
+
+- action: closed T07: loader.example.jsonc drafted with listen/policy/engines/models/aliases; host-specific values marked TODO-HOST
+
+## 2026-10-28T12:15:16Z
+
+- action: checkpoint (design ratified end to end; fakes + front door are next and need no host facts)
+
+## 2026-10-28T12:58:39Z
+
+- action: host probe received (tbr-llm02): Ubuntu 26.04.1, systemd 259 (manager degraded but usable), 2x V620 confirmed (Navi21 DID 0x73a1), 64.5GB RAM with only 7.7GB MemAvailable while Strata resident, /dev/kfd present, ROCm OK. Strata live at 8123 via .venv/bin/python serve/server.py --engine strata --config strata-iq3_s.json --port 8123 --open (cwd ~/Strata), spawns child engine + strata-vision processes; config has port 8123, api_key set, idle_unload_s 0. Strata /health is UNAUTHENTICATED and returns loaded:true + model name + max_context 262144 - so readiness needs no engine API key. Maya lives at /mnt/ollama_storage/project-maya (maya.py, maya.sh, build-hip/MAYA-BUILD.json) with configs maya-ds4-hip.json and maya-maya-s-v2-iq2_xxs-hip.json - no glm-5.3-flash config found, and no maya process running; port 8080 is held by an unknown non-owning service. Redacted the live Strata api_key out of the probe file and gitignored *probe*.txt, .env, loader.config.jsonc. User: Maya is NOT yet a systemd service; Strata already is (unit file to be supplied).
+- next: write the Maya-as-a-service options doc + draft llm-engine@maya@ template; ask user for the Strata unit file and which maya-*.json maps to which model
+
+## 2026-10-28T13:01:38Z
+
+- action: closed T02: probe captured real Strata cmdline (.venv/bin/python serve/server.py --engine strata --config ~/Strata/strata-iq3_s.json --port 8123 --open, cwd ~/Strata) + child engine/strata + strata-vision; Maya at /mnt/ollama_storage/project-maya with maya-ds4-hip.json + maya-maya-s-v2-iq2_xxs-hip.json
+
+## 2026-10-28T13:01:38Z
+
+- action: closed T03: live probes on 8123: /health unauthenticated -> {status:ok, loaded:true, model:qwen3.8-flash-next-iq3_s, max_context:262144, service:strata}; /v1/models /props /status -> 401 without key. Nothing on 8124-8126; 8080 held by a non-owned service.
+
+## 2026-10-28T13:47:32Z
+
+- action: drafted deploy/systemd/llm-engine@.service - safe Maya unit template: placeholders <MAYA_DIR> <MAYA_VENV_PY> <ENV_DIR> <SERVICE_USER>, per-instance EnvironmentFile engines/%i.env (MAYA_CONFIG/MAYA_PORT braced), ExecStartPre preflight, KillMode=control-group, Restart=no, StartLimitBurst=2, MemoryMax deliberately unset, no browser-open flag. Two ExecStart variants (maya.sh vs explicit venv python), flags marked UNCONFIRMED pending maya.py --help. Noted systemd has no trailing comments on value lines.
+- next: user: supply Strata unit file + topology A/B + maya.py --help; meanwhile T08 fake-engine harness
+
+## 2026-10-28T13:47:32Z
+
+- action: closed T14: template drafted for Maya engines (deploy/systemd/llm-engine@.service); loader's own llm-loader.service unit still pending
+
+## 2026-10-28T14:19:30Z
+
+- action: closed T17: topology B (system units, User=asrrin29) adopted from the user's existing strata.service; user-services option withdrawn; sudoers grant drafted instead of polkit
+
+## 2026-10-28T14:19:30Z
+
+- action: closed T18: strata.service supplied: Type=simple, User=asrrin29, WorkingDirectory=/home/asrrin29/Strata, ExecStart=/home/asrrin29/Strata/setup.sh, Restart=on-failure, WantedBy=multi-user.target. strata-iq3_s.json carries exe/args/port 8123/api_key/env{STRATA_HIP_PROMPT_F16}/log/model_name qwen3.8-flash-next-iq3_s, max-context 262144, gpu [0,1], idle_unload_s 0
+
+## 2026-10-28T14:19:30Z
+
+- action: wrote deploy/systemd/maya-ds4.service (concrete unit mirroring strata.service, minus [Install], Restart=no, StartLimitBurst=2, KillMode=control-group, TimeoutStopSec=120) and deploy/systemd/llm-loader.sudoers (verb+unit-specific grant). Updated loader.example.jsonc: strata unit=strata.service scope=system, log_path, api_key_env required for /v1/chat, context_length 262144 verified. JSONC parses; all models/aliases resolve to declared engines.
+- next: start T08 fake-engine harness + T09 front door; still need maya.py --help and the GLM-5.3 config question answered
+
+## 2026-10-28T14:31:12Z
+
+- action: added PLAN.md 5b (web UI passthrough): route /v1/* by model, loader owns /v1models + /health + /loader/*, everything else root-passthrough to the RESIDENT engine with Host/Origin/Referer rewritten. Rejected prefix mounting (absolute asset refs break it; base-path support unverified in both engines). Accepted consequences: dashboard = resident engine only (never swap 60GB to render a page), WebSocket proxying is a real extra component (fetch cannot proxy upgrades), and / serves the loader's own status page when nothing is resident. Extended probe-host.sh to fetch / and look for absolute asset refs, probe WS upgrade, and grep engine configs for base_path/root_path/url_prefix keys.
+- next: user reruns probe on host (or checks a dashboard's devtools network tab) to settle absolute-refs + WS; then T08 harness
+
+## 2026-10-28T17:33:01Z
+
+- action: closed T19: RESOLVED by user: GLM-5.3 is served by run-maya-maya-s-v2-iq2_xxs-hip.sh (config maya-maya-s-v2-iq2_xxs-hip.json), launched as system service maya-glm. maya-ds4 = DeepSeek via maya-ds4-hip.json. Both follow the strata pattern: all config in the engine JSON, unit ExecStart is a launcher script - so no CLI flags in unit files and no EnvironmentFile needed.
+
+## 2026-10-28T17:33:01Z
+
+- action: closed T20: maya.py --help no longer needed: engine flags live in the JSON configs
+
+## 2026-10-28T17:33:01Z
+
+- action: closed T21: RESOLVED: maya-glm and maya-ds4 are system services with Restart=no and NOT enabled at boot; strata.service stays enabled. This matches the home/guest design exactly - no config change needed.
+
+## 2026-10-28T17:33:01Z
+
+- action: user created maya-glm + maya-ds4 system services (strata-shaped: launcher script + JSON config, Restart=no, not enabled at boot; strata stays enabled). GLM-5.3 = run-maya-maya-s-v2-iq2_xxs-hip.sh. User will retarget engine ports during testing. GREEN LIGHT to implement. Starting the code: package.json, src/log.ts, src/config.ts (JSONC + strict validation incl. engine-port-collides-with-listen-port check), tests.
+- next: run config tests green, then systemd control + adapters, then scheduler, then front door/proxy
+
+## 2026-10-28T17:38:56Z
+
+- action: checkpoint (config + systemd + memory layers implemented and tested)
+
+## 2026-10-28T17:38:56Z
+
+- action: closed T16: systemctl boundary is an injectable ExecFn; 13 tests in test/systemd.test.ts exercise it with a fake runner - no systemd needed. isFullyStopped treats deactivating/activating as NOT stopped (they still hold GPU memory).
+
+## 2026-10-28T17:38:56Z
+
+- action: learned Node 22 strip-only TS constraints project-wide: no constructor parameter properties (ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX), and a doc comment containing */ closes early (ERR_INVALID_TYPESCRIPT_SYNTAX). Recorded in .agent/NOTES.md. Wrote src/log.ts (journald-friendly key=value), src/systemd.ts (Systemctl over injectable ExecFn, sudo -n for system scope as non-root, short start timeout vs 180s stop timeout), src/mem.ts (MemAvailable MB parsing + waitForMemory polling with ok:false on timeout). 31 tests green.
+- next: adapters: strata (POST /load, /unload 409-while-busy, /health loaded:true) + maya (unit-level only, ready_when reachable), with a fake fetch; then scheduler
+
+## 2026-10-28T17:57:16Z
+
+- action: checkpoint (scheduler done; 65 tests green)
+
+## 2026-10-28T17:57:16Z
+
+- action: closed T08: adapters implemented + 15 tests: strata loaded:true vs maya ready_when=reachable, 401 handling, /unload 409=busy, injectable probeTimeoutMs
+
+## 2026-10-28T17:57:16Z
+
+- action: closed T09: src/scheduler.ts: single-resident invariant, lifecycle mutex held only for transitions, in-flight refcount + drain, memory floor checked against the INCOMING engine's required_mem_mb, home-engine pinning, guest idle eviction, start retries, failed-start stops the unit
+
+## 2026-10-28T17:57:16Z
+
+- action: closed T10: 19 scheduler tests green incl. swap ordering, late memory reclaim, never-stop-a-busy-engine, model-slept-underneath reload, idle eviction of guests only
+
+## 2026-10-28T17:57:16Z
+
+- action: closed T11: max_wait_s implemented as queue-time bound (0=unbounded); PLAN.md 6 corrected to match. Two extra bounds documented: reclaim_timeout_s and busy-refusal.
+
+## 2026-10-28T17:57:16Z
+
+- action: Scheduler complete, 65 tests green (18 config, 13 systemd/mem, 15 adapters, 19 scheduler). Three real bugs found by tests and fixed: (1) memory floor was checked against the STOPPED engine's requirement instead of the INCOMING one - would have let a 340GB load start on 40GB free; (2) waitForMemory used its own real timer, ignoring the injected clock, so reclaim waits were untestable; (3) drain() mixed real timers with the injected clock and spun forever. Also fixed: stopEngine cleared resident before building the error, yielding 'null: stopped strata...'; and evictIdle now returns a decline REASON ('home engine stays warm', 'idle 40s of 60s') because 'why is this still loaded' is the first question the status page must answer. NODE22 LIMIT: no parameter properties - bit me twice, grep for 'constructor(.*readonly' before trusting a file.
+- next: write src/http.ts front door: routing table from PLAN 5b, /v1/models with state field, /v1/chat/completions proxying with SSE + keepalive comments, LoaderError -> status/Retry-After mapping, then root passthrough proxy (Host/Origin rewrite + WS upgrade), then status page, then src/index.ts
+
+## 2026-10-28T19:21:18Z
+
+- action: deploy artifacts: llm-loader.service + sudoers.d grant + install README; chose sudoers over polkit per user
+- next: on tbr-llm02: run probe-host.sh, confirm maya unit names, install sudoers + unit, foreground smoke test
+
+## 2026-10-28T20:20:09Z
+
+- action: fixed ERR_UNKNOWN_FILE_EXTENSION: host Node cannot run bare .ts; added bin/llm-loader version-detecting launcher, unit ExecStart now calls it; probe-host.sh gained a node section; test/launcher.test.ts covers the version matrix
+- next: on tbr-llm02: node -v, then re-run probe-host.sh node section; prefer installing Node 22.18+; re-copy bin/ and the unit, daemon-reload, restart

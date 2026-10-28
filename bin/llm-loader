@@ -1,0 +1,68 @@
+#!/bin/sh
+# llm-loader launcher - resolves how to run the TypeScript entrypoint.
+#
+# Why this exists: the entrypoint is a .ts file, and Node only learned to load
+# those in stages.
+#   Node < 22.6    no .ts loader at all -> TypeError ERR_UNKNOWN_FILE_EXTENSION
+#   22.6  - 22.17  loads .ts only with --experimental-strip-types
+#   22.18+         loads .ts with no flag (and 23.6+; 23.0-23.5 need the flag)
+#
+# Rather than hard-code one form into the systemd unit and break on the next
+# Node, this picks the right invocation and - more importantly - fails with a
+# legible line in the journal instead of a cryptic ERR_UNKNOWN_FILE_EXTENSION.
+#
+# No build step and no runtime dependencies are ratified design constraints, so
+# the shim stays here rather than moving into a compile step.
+
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ENTRY="$ROOT/src/index.ts"
+
+NODE=${LLM_LOADER_NODE:-node}
+command -v "$NODE" >/dev/null 2>&1 || {
+  echo "llm-loader: '$NODE' not found on PATH. Set LLM_LOADER_NODE to an absolute path." >&2
+  exit 1
+}
+
+VERSION=$("$NODE" -p 'process.versions.node' 2>/dev/null || echo "unknown")
+MAJOR=${VERSION%%.*}
+REST=${VERSION#*.}
+MINOR=${REST%%.*}
+
+case "$MAJOR" in ''|*[!0-9]*)
+  echo "llm-loader: cannot determine Node version from '$NODE' (got: $VERSION)." >&2
+  echo "llm-loader: Node >= 22.6 is required for TypeScript type stripping." >&2
+  exit 1 ;;
+esac
+case "$MINOR" in ''|*[!0-9]*) MINOR=0 ;; esac
+
+STRIP_FLAGS=""
+if [ "$MAJOR" -eq 22 ] && [ "$MINOR" -lt 6 ]; then
+  STRIP_FLAGS=too-old
+elif [ "$MAJOR" -lt 22 ]; then
+  STRIP_FLAGS=too-old
+elif [ "$MAJOR" -eq 22 ] && [ "$MINOR" -lt 18 ]; then
+  STRIP_FLAGS=needs-flag
+elif [ "$MAJOR" -eq 23 ] && [ "$MINOR" -lt 6 ]; then
+  STRIP_FLAGS=needs-flag
+fi
+
+# Name the interpreter and the mode in the journal. "which node did the service
+# actually run" is the first question whenever a .ts entrypoint fails, and it is
+# otherwise invisible: the shell's node and the service's node can differ, and a
+# stale error from a since-replaced interpreter looks identical to a live one.
+echo "llm-loader: interpreter $NODE ($VERSION), mode=${STRIP_FLAGS:-none}" >&2
+
+case "$STRIP_FLAGS" in
+  too-old)
+    echo "llm-loader: Node $VERSION is too old; >= 22.6 is required to run .ts directly." >&2
+    echo "llm-loader: install Node 22.18+ (no flag needed) or see deploy/README.md." >&2
+    exit 1 ;;
+  needs-flag)
+    echo "llm-loader: Node $VERSION needs --experimental-strip-types for .ts files." >&2
+    echo "llm-loader: consider upgrading to 22.18+, where it is enabled by default." >&2
+    exec "$NODE" --experimental-strip-types --disable-warning=ExperimentalWarning "$ENTRY" "$@" ;;
+  *)
+    exec "$NODE" "$ENTRY" "$@" ;;
+esac

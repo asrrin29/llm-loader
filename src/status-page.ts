@@ -1,0 +1,248 @@
+// status-page.ts - the loader's own page, served at / when no engine is resident.
+//
+// Design note: this is an instrument panel, not a marketing page. The thing that
+// actually governs this machine is RAM, so the page leads with the memory rail
+// and the engine bays rather than with a summary of itself. Hatched fill means
+// "occupied", the way an engineering drawing marks a filled section.
+import type { Scheduler } from "./scheduler.ts";
+
+interface EventEntry {
+  at: number;
+  level: string;
+  message: string;
+}
+
+const escapeHtml = (s: unknown): string =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+
+const ago = (ms: number): string => {
+  if (!ms) return "never";
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  return `${Math.round(s / 3600)}h ago`;
+};
+
+const STATE_LABEL: Record<string, string> = {
+  stopped: "empty",
+  starting: "loading",
+  ready: "occupied",
+  stopping: "releasing",
+  failed: "fault",
+};
+
+function bayBoard(scheduler: Scheduler): string {
+  const status = scheduler.status();
+  return status.engines
+    .map((e) => {
+      const occupied = status.resident === e.name;
+      const home = status.homeEngine === e.name;
+      return `
+      <div class="bay ${occupied ? "is-occupied" : ""} ${e.state === "failed" ? "is-fault" : ""}">
+        <div class="bay-id">
+          <span class="bay-name">${escapeHtml(e.name)}</span>
+          <span class="bay-sub">${escapeHtml(e.adapter)} · ${escapeHtml(e.baseUrl)}</span>
+        </div>
+        <div class="bay-state">
+          <span class="chip chip-${escapeHtml(e.state)}">${STATE_LABEL[e.state] ?? escapeHtml(e.state)}</span>
+          ${home ? '<span class="chip chip-home">home</span>' : ""}
+        </div>
+        <div class="bay-meta">
+          ${e.inFlight ? `<span>${e.inFlight} request${e.inFlight === 1 ? "" : "s"} in flight</span>` : ""}
+          ${e.idleSeconds !== null ? `<span>idle ${e.idleSeconds}s</span>` : ""}
+          <span class="mono">${escapeHtml(e.unit)}</span>
+        </div>
+        ${e.lastError ? `<div class="bay-fault mono">${escapeHtml(e.lastError)}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+}
+
+function modelTable(scheduler: Scheduler): string {
+  const status = scheduler.status();
+  const rows = status.models
+    .map(
+      (m) => `
+      <tr>
+        <td class="mono strong">${escapeHtml(m.id)}</td>
+        <td class="mono dim">${escapeHtml(m.engine)}</td>
+        <td><span class="dot dot-${escapeHtml(m.state)}"></span>${escapeHtml(m.state)}</td>
+        <td class="mono dim">${m.contextLength ? m.contextLength.toLocaleString("en-US") : "—"}</td>
+        <td><button class="btn" data-warm="${escapeHtml(m.id)}">Warm this model</button></td>
+      </tr>`,
+    )
+    .join("");
+  const aliases = Object.entries(status.aliases)
+    .map(([a, t]) => `<code>${escapeHtml(a)}</code> → <span class="mono">${escapeHtml(t)}</span>`)
+    .join(" · ");
+  return `
+    <table>
+      <thead><tr><th>Model</th><th>Engine</th><th>State</th><th>Context</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${aliases ? `<p class="aliases">Aliases: ${aliases}</p>` : ""}`;
+}
+
+function eventLog(events: EventEntry[]): string {
+  if (events.length === 0) return `<p class="dim">Nothing has happened yet.</p>`;
+  return `<ol class="log">${events
+    .slice(0, 25)
+    .map(
+      (e) =>
+        `<li class="log-${escapeHtml(e.level)}"><span class="mono dim">${ago(e.at)}</span> ${escapeHtml(e.message)}</li>`,
+    )
+    .join("")}</ol>`;
+}
+
+export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvailableMb: number | null = null): string {
+  const status = scheduler.status();
+  const residentName = status.resident;
+
+  // The lead is the machine's real headline: is the hardware held, and is there
+  // room for anything else.
+  const headline = residentName
+    ? `${escapeHtml(residentName)} is holding the hardware`
+    : "Nothing is loaded. The GPUs are free.";
+  const subline = residentName
+    ? "Reaching another engine's dashboard means swapping it in — that is a deliberate act, not a side effect of browsing."
+    : "A request for any model below will start its engine. A large model takes minutes to load.";
+
+  const memBlock =
+    memAvailableMb === null
+      ? ""
+      : `<div class="rail" role="img" aria-label="Available memory ${memAvailableMb} MB">
+           <div class="rail-label"><span>Memory available</span><span class="mono">${(memAvailableMb / 1024).toFixed(1)} GB free</span></div>
+           <div class="rail-track"><div class="rail-fill" style="width:${Math.min(100, (memAvailableMb / 65536) * 100)}%"></div></div>
+         </div>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-loader · engine bay</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --panel:#1C1F24; --raise:#252A31; --rule:#39414B;
+    --ink:#EDEAE3; --dim:#8A93A0;
+    --amber:#E8A33D; --teal:#4FB3A9; --red:#D45B4C;
+    --display:"Archivo Black","Helvetica Neue",system-ui,sans-serif;
+    --sans:"IBM Plex Sans","Helvetica Neue",system-ui,sans-serif;
+    --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--panel);color:var(--ink);font-family:var(--sans);line-height:1.5}
+  .wrap{max-width:1080px;margin:0 auto;padding:2rem 1.25rem 4rem}
+
+  header{border-bottom:2px solid var(--rule);padding-bottom:1rem;margin-bottom:2rem}
+  .eyebrow{font-family:var(--mono);font-size:.72rem;letter-spacing:.18em;text-transform:uppercase;color:var(--dim)}
+  h1{font-family:var(--display);font-size:clamp(1.7rem,4.6vw,3.1rem);line-height:1.05;margin:.35rem 0 .5rem;letter-spacing:-.01em}
+  .subline{color:var(--dim);max-width:62ch;margin:0;font-size:.94rem}
+
+  h2{font-family:var(--mono);font-size:.72rem;letter-spacing:.18em;text-transform:uppercase;
+     color:var(--dim);font-weight:500;margin:2.5rem 0 .75rem}
+
+  /* Signature: the bays. Hatched fill = occupied, as on an engineering drawing. */
+  .bays{display:grid;gap:.5rem}
+  .bay{display:grid;grid-template-columns:1fr auto;gap:.25rem 1rem;padding:.85rem 1rem;
+       border:1px solid var(--rule);background:var(--raise);position:relative}
+  .bay::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:0;
+       background:repeating-linear-gradient(135deg,transparent 0 9px,rgba(232,163,61,.13) 9px 11px);
+       transition:opacity .25s}
+  .bay.is-occupied::before{opacity:1}
+  .bay.is-occupied{border-color:var(--amber)}
+  .bay.is-fault{border-color:var(--red)}
+  .bay-id{display:flex;flex-direction:column;min-width:0}
+  .bay-name{font-family:var(--display);font-size:1.15rem;letter-spacing:-.005em}
+  .bay-sub{font-family:var(--mono);font-size:.74rem;color:var(--dim)}
+  .bay-state{display:flex;gap:.4rem;align-items:flex-start}
+  .bay-meta{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.9rem;font-size:.8rem;color:var(--dim)}
+  .bay-fault{grid-column:1/-1;color:var(--red);font-size:.78rem;white-space:pre-wrap;
+             border-left:2px solid var(--red);padding-left:.6rem;margin-top:.3rem}
+
+  .chip{font-family:var(--mono);font-size:.68rem;letter-spacing:.12em;text-transform:uppercase;
+        padding:.25rem .5rem;border:1px solid var(--rule);color:var(--dim)}
+  .chip-ready,.chip-starting{color:var(--amber);border-color:var(--amber)}
+  .chip-failed{color:var(--red);border-color:var(--red)}
+  .chip-home{color:var(--teal);border-color:var(--teal)}
+
+  .rail{margin-top:1.25rem}
+  .rail-label{display:flex;justify-content:space-between;font-family:var(--mono);
+              font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+  .rail-track{height:10px;border:1px solid var(--rule);background:var(--raise);margin-top:.35rem}
+  .rail-fill{height:100%;background:repeating-linear-gradient(90deg,var(--teal) 0 3px,transparent 3px 6px)}
+
+  table{width:100%;border-collapse:collapse;font-size:.9rem}
+  th{text-align:left;font-family:var(--mono);font-size:.68rem;letter-spacing:.14em;text-transform:uppercase;
+     color:var(--dim);font-weight:500;padding:.4rem .6rem;border-bottom:1px solid var(--rule)}
+  td{padding:.6rem;border-bottom:1px solid rgba(57,65,75,.5);vertical-align:middle}
+  .mono{font-family:var(--mono)} .strong{font-weight:500} .dim{color:var(--dim)}
+  .dot{display:inline-block;width:7px;height:7px;margin-right:.5rem;border-radius:50%;background:var(--dim)}
+  .dot-ready{background:var(--amber)} .dot-loading,.dot-starting{background:var(--teal)}
+  .dot-failed{background:var(--red)}
+  .aliases{font-size:.8rem;color:var(--dim)} code{font-family:var(--mono);color:var(--ink)}
+
+  .btn{font-family:var(--mono);font-size:.72rem;letter-spacing:.06em;background:transparent;
+       color:var(--ink);border:1px solid var(--rule);padding:.4rem .7rem;cursor:pointer}
+  .btn:hover{border-color:var(--amber);color:var(--amber)}
+  .btn:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+  .btn-danger:hover{border-color:var(--red);color:var(--red)}
+  .actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1rem}
+
+  .log{list-style:none;margin:0;padding:0;font-size:.84rem}
+  .log li{padding:.3rem 0;border-bottom:1px solid rgba(57,65,75,.4)}
+  .log-warn{color:var(--amber)} .log-error{color:var(--red)}
+
+  .live{display:inline-flex;align-items:center;gap:.45rem;font-family:var(--mono);
+        font-size:.7rem;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+  .live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--teal);animation:pulse 2s infinite}
+  @keyframes pulse{50%{opacity:.25}}
+  @media (prefers-reduced-motion:reduce){.live::before{animation:none}.bay::before{transition:none}}
+  @media (max-width:640px){.bay{grid-template-columns:1fr}.bay-state{margin-top:.4rem}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="eyebrow">llm-loader · engine bay · <span class="live">live</span></div>
+    <h1>${headline}</h1>
+    <p class="subline">${subline}</p>
+  </header>
+
+  <h2>Engine bays</h2>
+  <div class="bays">${bayBoard(scheduler)}</div>
+  ${memBlock}
+  <div class="actions">
+    <button class="btn btn-danger" id="evict">Release the engine</button>
+    <button class="btn" id="reload">Refresh</button>
+  </div>
+
+  <h2>Models</h2>
+  ${modelTable(scheduler)}
+
+  <h2>Recent decisions</h2>
+  ${eventLog(events)}
+
+  <h2>API</h2>
+  <p class="dim mono" style="font-size:.8rem">
+    OpenAI-compatible base URL: <code>/v1</code> (this host) ·
+    state: <code>/loader/state</code> · events: <code>/loader/events</code>
+  </p>
+</div>
+<script>
+const post = async (path, body) => {
+  const r = await fetch(path, { method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(body||{}) });
+  if (!r.ok) { const t = await r.text(); alert(t); }
+  setTimeout(() => location.reload(), 400);
+};
+document.getElementById("evict").onclick = () => post("/loader/evict", {});
+document.getElementById("reload").onclick = () => location.reload();
+document.querySelectorAll("[data-warm]").forEach(b => { b.onclick = () => post("/loader/switch", { model: b.dataset.warm }); });
+setTimeout(() => location.reload(), 15000);
+</script>
+</body>
+</html>`;
+}

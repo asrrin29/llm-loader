@@ -1,0 +1,185 @@
+// Tests for the engine adapters, driven by a fake fetch: no network, no engines.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { createAdapter, resolveApiKey, type FetchFn } from "../src/adapters.ts";
+import type { EngineConfig } from "../src/config.ts";
+
+const STRATA: EngineConfig = {
+  name: "strata",
+  adapter: "strata",
+  unit: "strata.service",
+  unitScope: "system",
+  baseUrl: "http://127.0.0.1:8124",
+  apiKeyEnv: "LOADER_STRATA_API_KEY",
+  health: { stateUrl: "/health", modelsUrl: "/v1/models", readyWhen: "loaded" },
+  loadPath: "/load",
+  unloadPath: "/unload",
+  logPath: null,
+};
+
+const MAYA: EngineConfig = {
+  name: "maya-ds4",
+  adapter: "maya",
+  unit: "maya-ds4.service",
+  unitScope: "system",
+  baseUrl: "http://127.0.0.1:8125",
+  apiKeyEnv: "LOADER_MAYA_API_KEY",
+  health: { stateUrl: "/health", modelsUrl: "/v1/models", readyWhen: "reachable" },
+  loadPath: null,
+  unloadPath: null,
+  logPath: null,
+};
+
+function fakeFetch(handler: (url: string, init: RequestInit) => Response | Promise<Response>): {
+  fetchFn: FetchFn;
+  calls: Array<{ url: string; init: RequestInit }>;
+} {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const fetchFn: FetchFn = async (url, init = {}) => {
+    calls.push({ url: url as string, init });
+    return handler(url as string, init);
+  };
+  return { fetchFn, calls };
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+// The exact shapes captured live from tbr-llm02 on 2026-10-28.
+const STRATA_HEALTH_LOADED = {
+  status: "ok",
+  max_context: 262144,
+  model: "qwen3.8-flash-next-iq3_s",
+  images: true,
+  api_key: true,
+  image_generation: false,
+  loaded: true,
+  service: "strata",
+};
+
+test("strata /health loaded:true means ready to serve", async () => {
+  const { fetchFn } = fakeFetch(() => json(200, STRATA_HEALTH_LOADED));
+  const a = createAdapter(STRATA, { fetchFn, apiKey: null });
+  const p = await a.probe();
+  assert.equal(p.reachable, true);
+  assert.equal(p.loaded, true);
+  assert.equal(p.modelName, "qwen3.8-flash-next-iq3_s");
+});
+
+test("strata unit up but model asleep is NOT ready", async () => {
+  // This is the state Strata is designed to sit in; the scheduler must call
+  // requestLoad rather than proxy the request.
+  const { fetchFn } = fakeFetch(() => json(200, { ...STRATA_HEALTH_LOADED, loaded: false }));
+  const p = await createAdapter(STRATA, { fetchFn, apiKey: null }).probe();
+  assert.equal(p.reachable, true);
+  assert.equal(p.loaded, false);
+});
+
+test("a refused connection is unreachable, not an exception", async () => {
+  const { fetchFn } = fakeFetch(() => Promise.reject(new Error("ECONNREFUSED")));
+  const p = await createAdapter(MAYA, { fetchFn, apiKey: null }).probe();
+  assert.equal(p.reachable, false);
+  assert.match(p.error ?? "", /ECONNREFUSED/);
+});
+
+test("strata /health works with no API key (verified on host)", async () => {
+  const { fetchFn, calls } = fakeFetch(() => json(200, STRATA_HEALTH_LOADED));
+  const a = createAdapter(STRATA, { fetchFn, apiKey: null });
+  const p = await a.probe();
+  assert.equal(p.loaded, true);
+  const headers = calls[0].init.headers as Record<string, string>;
+  assert.ok(!("Authorization" in headers), "must not send an Authorization header we do not have");
+});
+
+test("maya 401 proves the server is up but is not ready", async () => {
+  // Live on 8080: {"error":{"code":401,"message":"An authentication key is required"}}
+  const { fetchFn } = fakeFetch(() =>
+    json(401, { error: { code: 401, message: "An authentication key is required", type: "invalid_request_error" } }),
+  );
+  const p = await createAdapter(MAYA, { fetchFn, apiKey: null }).probe();
+  assert.equal(p.reachable, true);
+  assert.equal(p.loaded, false);
+  assert.equal(p.authRequired, true);
+  assert.match(p.error ?? "", /requires an API key/);
+});
+
+test("maya ready_when=reachable: a 200 with no model state is usable", async () => {
+  const { fetchFn } = fakeFetch(() => json(200, { status: "ok" }));
+  const p = await createAdapter(MAYA, { fetchFn, apiKey: "k" }).probe();
+  assert.equal(p.loaded, true, "Maya has no model-level state; up == usable");
+});
+
+test("a non-2xx health response is reachable but not ready", async () => {
+  const { fetchFn } = fakeFetch(() => new Response("loading", { status: 503 }));
+  const p = await createAdapter(MAYA, { fetchFn, apiKey: "k" }).probe();
+  assert.equal(p.reachable, true);
+  assert.equal(p.loaded, false);
+  assert.equal(p.statusCode, 503);
+});
+
+test("non-JSON health body does not crash the probe", async () => {
+  const { fetchFn } = fakeFetch(() => new Response("<html>gateway</html>", { status: 200 }));
+  const p = await createAdapter(STRATA, { fetchFn, apiKey: null }).probe();
+  assert.equal(p.reachable, true);
+});
+
+test("requestLoad is a no-op for maya and posts to strata", async () => {
+  const maya = createAdapter(MAYA, { fetchFn: fakeFetch(() => json(200, {})).fetchFn, apiKey: null });
+  assert.deepEqual(await maya.requestLoad(), { kind: "unsupported" });
+
+  const { fetchFn, calls } = fakeFetch(() => json(200, { ok: true }));
+  const strata = createAdapter(STRATA, { fetchFn, apiKey: "k" });
+  assert.deepEqual(await strata.requestLoad(), { kind: "loaded" });
+  assert.match(calls[0].url, /http:\/\/127\.0\.0\.1:8124\/load$/);
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal((calls[0].init.headers as Record<string, string>).Authorization, "Bearer k");
+});
+
+test("requestLoad surfaces the engine's own error message", async () => {
+  const { fetchFn } = fakeFetch(() => json(500, { error: { message: "not enough free vram" } }));
+  const r = await createAdapter(STRATA, { fetchFn, apiKey: null }).requestLoad();
+  assert.equal(r.kind, "error");
+  assert.match((r as { message: string }).message, /not enough free vram/);
+});
+
+test("unload 409 means busy - the scheduler must drain, not force-kill", async () => {
+  const { fetchFn } = fakeFetch(() => json(409, { error: { message: "request in flight" } }));
+  const r = await createAdapter(STRATA, { fetchFn, apiKey: null }).requestUnload();
+  assert.deepEqual(r, { kind: "busy" });
+});
+
+test("unload is unsupported for maya, so the scheduler stops the unit instead", async () => {
+  const maya = createAdapter(MAYA, { fetchFn: fakeFetch(() => json(200, {})).fetchFn, apiKey: null });
+  assert.deepEqual(await maya.requestUnload(), { kind: "unsupported" });
+});
+
+test("resolveApiKey reads api_key_env from the environment", () => {
+  assert.equal(resolveApiKey(STRATA, { LOADER_STRATA_API_KEY: "sekrit" } as NodeJS.ProcessEnv), "sekrit");
+  assert.equal(resolveApiKey(STRATA, {} as NodeJS.ProcessEnv), null);
+  assert.equal(resolveApiKey(STRATA, { LOADER_STRATA_API_KEY: "" } as NodeJS.ProcessEnv), null);
+  const noKey: EngineConfig = { ...STRATA, apiKeyEnv: null };
+  assert.equal(resolveApiKey(noKey, { LOADER_STRATA_API_KEY: "x" } as NodeJS.ProcessEnv), null);
+});
+
+test("health probes are time-bounded so a wedged engine cannot hang startup", async () => {
+  const { fetchFn } = fakeFetch((_url, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      // Never resolve; only an abort (via signal) can end this.
+      (init.signal as AbortSignal).addEventListener("abort", () => reject(new Error("aborted")));
+    }),
+  );
+  const started = Date.now();
+  const p = await createAdapter(STRATA, { fetchFn, apiKey: null, probeTimeoutMs: 50 }).probe();
+  assert.equal(p.reachable, false);
+  assert.match(p.error ?? "", /abort/i);
+  assert.ok(Date.now() - started < 2_000, "probe must give up rather than wait forever");
+});
+
+test("probe hits the configured state_url, not a hardcoded path", async () => {
+  const custom: EngineConfig = { ...MAYA, health: { ...MAYA.health, stateUrl: "/status" } };
+  const { fetchFn, calls } = fakeFetch(() => json(200, { ok: true }));
+  await createAdapter(custom, { fetchFn, apiKey: null }).probe();
+  assert.match(calls[0].url, /\/status$/);
+});

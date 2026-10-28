@@ -1,0 +1,44 @@
+# /etc/sudoers.d/llm-loader
+#
+# Lets the unprivileged loader service user start and stop the inference engine
+# units. Chosen over polkit because it is one inspectable file and does not
+# depend on a session bus - the loader runs as a system service with no login
+# session, which is exactly the case polkit handles worst.
+#
+# Install:  sudo install -m 0440 deploy/sudoers.d/llm-loader /etc/sudoers.d/llm-loader
+# Verify:   sudo visudo -cf /etc/sudoers.d/llm-loader   # must be clean before install
+#
+# IMPORTANT: the loader always invokes
+#     sudo -n systemctl --no-pager <verb> <unit>
+# so `--no-pager` is part of the argument string and must appear in every
+# pattern. A grant written as `systemctl start strata.service` would NOT match,
+# and every engine start would fail with "sudo: a password is required". That
+# exact command shape is asserted by test/systemd.test.ts, so the code and this
+# file cannot drift apart silently.
+#
+# Every command is an absolute path, so PATH cannot be used to substitute a
+# different systemctl, and no secure_path override is needed.
+#
+# Reads are NOT elevated: any user can query unit state from the system manager,
+# so the loader runs `systemctl show` directly. That is what keeps this grant free
+# of wildcards, and it means a compromised loader cannot use it to inspect
+# arbitrary units as root.
+
+asrrin29 ALL=(root) NOPASSWD: \
+    /usr/bin/systemctl --no-pager start strata.service, \
+    /usr/bin/systemctl --no-pager stop strata.service, \
+    /usr/bin/systemctl --no-pager start maya-glm.service, \
+    /usr/bin/systemctl --no-pager stop maya-glm.service, \
+    /usr/bin/systemctl --no-pager start maya-ds4.service, \
+    /usr/bin/systemctl --no-pager stop maya-ds4.service
+
+# Deliberately not granted:
+#   * restart/reload/enable/disable/edit/kill - the loader never calls them.
+#     `restart` in particular would let it interrupt an engine that is
+#     mid-generation without going through the loader's drain logic.
+#   * any unit not named above - notably ollama.service, and whatever owns the
+#     other ports on this box.
+#   * `systemctl` without --no-pager, and `sudo` with any other command.
+#
+# sudoers is read per invocation, so adding a unit for a new engine takes effect
+# immediately; no daemon reload is needed.

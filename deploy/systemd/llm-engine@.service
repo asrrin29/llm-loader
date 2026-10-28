@@ -1,0 +1,114 @@
+# llm-engine@.service — Project Maya engine template  [SUPERSEDED - keep for reference]
+#
+# Prefer deploy/systemd/maya-ds4.service: the existing strata.service shows that
+# these engines keep exe/args/port/env in their own config JSON, so a concrete
+# per-engine unit needs none of the placeholder machinery below. This template is
+# the alternative only if you would rather parameterise units by instance name.
+#
+# One unit per Maya instance: start as llm-engine@maya-ds4, llm-engine@maya-glm.
+# The instance name (%i) is the loader's engine name and selects the per-instance
+# env file; no model-specific facts live in this file.
+#
+# Install per topology (decision T17 still open):
+#   A user   (recommended): cp to ~/.config/systemd/user/llm-engine@.service
+#                           then: systemctl --user start llm-engine@maya-ds4
+#   B system: cp to /etc/systemd/system/llm-engine@.service, uncomment User=,
+#           then: systemctl start llm-engine@maya-ds4
+#
+# After any edit: systemctl [--user] daemon-reload
+# Verify without starting: systemd-analyze [--user] verify llm-engine@.service
+#
+# Instantiate by replacing the <PLACEHOLDERS> (systemd itself does not expand
+# them; verify rejects them - that is the safety net):
+#   sed -e 's|<MAYA_DIR>|/mnt/ollama_storage/project-maya|g' \
+#       -e 's|<ENV_DIR>|%h/.config/llm-loader|g' \
+#     deploy/systemd/llm-engine@.service > ~/.config/systemd/user/llm-engine@.service
+
+[Unit]
+Description=Project Maya inference engine (%i)
+After=network.target
+# A failed load on this box means out-of-RAM, not bad luck. Do not hammer it:
+# two attempts per 10 min, then leave the unit failed for the loader to report.
+StartLimitIntervalSec=600
+StartLimitBurst=2
+
+[Service]
+# maya.sh ends in `exec .venv/bin/python maya.py ...`, so the unit's main process
+# IS the server and SIGTERM reaches it directly. systemd considers the unit
+# "started" at fork - model readiness is the loader's job via GET /health, not
+# something this unit can signal.
+Type=simple
+
+# maya.sh cds to its own directory and maya.py resolves maya-*.json and
+# build-hip/ relative to cwd. This line is mandatory, not cosmetic.
+# (systemd has no trailing comments - keep every comment on its own line.)
+# Observed on tbr-llm02: /mnt/ollama_storage/project-maya
+WorkingDirectory=<MAYA_DIR>
+
+# Refuse to start when setup is incomplete. A service can never answer maya.sh's
+# first-run prompts (venv build, engine compile, "download the model?"); fail
+# fast with a clear journal message instead. Validates the same env file below.
+ExecStartPre=<MAYA_DIR>/scripts/maya-preflight %i
+
+# Per-instance facts (config file, port, ROCm vars, API key) live in a mode-0600
+# env file, NOT in the unit and NOT in git:
+#   A user:   %h/.config/llm-loader/engines/%i.env
+#   B system: /etc/llm-loader/engines/%i.env
+# The leading '-' means "optional if missing" - the preflight enforces presence,
+# so a missing file fails there with a good message rather than here obscurely.
+EnvironmentFile=-<ENV_DIR>/engines/%i.env
+
+# --------------------------------------------------------------------------
+# ExecStart - two variants, keep exactly one. Flag spellings are UNCONFIRMED on
+# this build: verify with `python maya.py --help` on the host before enabling.
+# Never add a browser-open flag (Strata's --open lesson): there is no browser.
+#
+# Variant 1 (recommended): let maya.sh locate and self-repair the venv.
+ExecStart=<MAYA_DIR>/maya.sh --config ${MAYA_CONFIG} --host 127.0.0.1 --port ${MAYA_PORT}
+#
+# Variant 2 (skip venv bootstrap; preflight must prove the venv is healthy):
+#   the Python command and venv path become explicit, which is easier to audit:
+# ExecStart=<MAYA_VENV_PY> <MAYA_DIR>/maya.py --config ${MAYA_CONFIG} --host 127.0.0.1 --port ${MAYA_PORT}
+# --------------------------------------------------------------------------
+# ${VAR} (braced) expands as a single argument; $VAR would word-split. Keep the
+# braces. Values the env file MUST define:
+#   MAYA_CONFIG = <MAYA_DIR>/maya-ds4-hip.json        (observed on tbr-llm02)
+#   MAYA_PORT   = 8125 | 8126                         (NOT 8080: foreign service owns it)
+# Values the env file SHOULD define (names to confirm against Maya docs/build):
+#   the engine API key (loader reads the same value from its own env), and any
+#   ROCm overrides needed by this build, e.g. HSA_OVERRIDE_GFX_VERSION,
+#   HIP_VISIBLE_DEVICES. Do not set them here; keep them out of the unit.
+
+# --- shutdown ----------------------------------------------------------------
+# Strata lesson: the engine is a process tree. Take the whole cgroup down;
+# "the main process exited" must not leave a child holding the GPUs.
+KillMode=control-group
+# The loader drains in-flight requests before stopping, but teardown of a resident
+# MoE takes time - give it 120 s before SIGKILL.
+TimeoutStopSec=120
+
+# The loader is the only thing that decides when an engine may exist. A
+# Restart=here would re-grab the RAM the loader just freed for the other engine.
+Restart=no
+
+# --- memory ------------------------------------------------------------------
+# MemoryMax is deliberately UNSET. These engines pin nearly all free RAM (host
+# shows ~7.7 GB MemAvailable with Strata resident); a cap below the model's
+# footprint gets the load OOM-killed mid-load, which is a worse failure than a
+# slow one. If you want a guard rail: measure a known-good load, then set
+# MemoryMax=<observed peak + ~4 GB> per instance via drop-in, not here.
+# MemoryMax=<MEASURED, DO NOT GUESS>
+
+# Filesystem hardening (ProtectHome/ReadOnlyPaths) is deliberately omitted: the
+# venv, logs, and pack/cache writes all live under MAYA_DIR, and hardening that
+# breaks a working install is not safety. Revisit only under topology B.
+
+# Topology B only - uncomment. User= gives the unit its groups from the user DB,
+# so that user must be in the render (and video, if needed) groups for /dev/dri.
+# User=<SERVICE_USER>
+
+[Install]
+# User units only. Do NOT enable system instances: an enabled engine unit starts
+# at boot on its own and defeats the loader's whole purpose. The loader starts
+# these; nothing should pull them in.
+WantedBy=default.target

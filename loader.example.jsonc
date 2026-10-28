@@ -1,0 +1,160 @@
+{
+  // llm-loader configuration. Copy to loader.config.jsonc and edit.
+  // JSONC: // comments are stripped before parsing.
+  //
+  // Every value marked TODO-HOST is a fact about the GPU box that probe-host.sh
+  // is meant to confirm. They are placeholders, not guesses to ship with.
+
+  "listen": {
+    "host": "127.0.0.1",          // loopback only by default; both engines default the same way
+    "port": 8123,                 // the port clients already use; never change it for clients
+    "api_key": null               // null = no auth. Set a string (or array) to require one.
+  },
+
+  "policy": {
+    // "Home" engine: kept resident, and restored eagerly whenever a guest goes idle.
+    // null disables pinning, so an idle loader holds nothing.
+    "home_engine": "strata",
+
+    // A guest engine is evicted this long after its last request, and memory is handed
+    // back to the home engine. Short enough to free the GPUs between tasks, long enough
+    // not to ping-pong during one working session.
+    "guest_idle_evict_s": 600,
+
+    // How long a request for a cold model may wait for it to warm.
+    // 0 = wait as long as it takes (the ratified default). Set a number to instead get
+    // 503 + Retry-After past that point.
+    "max_wait_s": 0,
+
+    // While warming, a streaming request gets SSE comment lines (": warming\n\n"), which
+    // are legal SSE and ignored by OpenAI-compatible parsers. Keeps client idle timeouts
+    // from firing during a multi-minute load. 0 disables.
+    "keepalive_comment_s": 15,
+
+    // Readiness polling. Generous on purpose: a 340 GB DeepSeek expert load and a 33-shard
+    // GGUF load both take minutes, and a short timeout is the failure mode that killed a
+    // backend mid-load on this hardware before (LocalAI exitCode=120).
+    "ready_poll_s": 5,
+    "ready_timeout_s": {
+      "strata": 600,
+      "maya-glm": 900,
+      "maya-ds4": 1800
+    },
+
+    // MemAvailable must clear an engine's requirement before it starts. Measured on
+    // tbr-llm02: MemTotal 64.5 GB, MemAvailable only ~7.7 GB while Strata is resident - so a
+    // swap must fully stop the old engine and poll for reclaim, never sleep a fixed interval.
+    // These are starting estimates to be tightened from real usage, not measurements.
+    "required_mem_mb": {
+      "strata": 40000,
+      "maya-ds4": 45000
+    },
+    // After stopping an engine, poll MemAvailable until it clears the next engine's
+    // requirement; give up after this long rather than starting a doomed load.
+    "reclaim_timeout_s": 120,
+
+    // A start that fails is retried this many times before the request gets an error.
+    "start_retries": 1
+  },
+
+  // One entry per engine. Engines are mutually exclusive by construction: the scheduler
+  // holds a single lock over them.
+  "engines": [
+    {
+      "name": "strata",
+      "adapter": "strata",
+      // VERIFIED: strata.service already exists on tbr-llm02 as a SYSTEM unit
+      // (User=asrrin29, ExecStart=setup.sh, Restart=on-failure, multi-user.target).
+      // Use it as-is; the loader only calls systemctl start/stop strata.
+      "unit": "strata.service",
+      "unit_scope": "system",
+      // TODO-HOST: change "port": 8123 -> 8124 in strata-iq3_s.json once the loader owns 8123.
+      "base_url": "http://127.0.0.1:8124",
+      // Required upstream: /v1/chat/completions on Strata needs the key (only /health is keyless).
+      // Same value as "api_key" in strata-iq3_s.json; read from env, never stored in this file.
+      "api_key_env": "LOADER_STRATA_API_KEY",
+      // Strata logs to its own file, not the journal (config "log" key). On engine failure the
+      // loader tails this rather than journalctl - the journal only shows setup.sh's stdout.
+      "log_path": "/home/asrrin29/Strata/strata-iq3_s.log",
+
+      // Strata's unit can be active with the model asleep - that is normal. Readiness
+      // therefore has two levels: the port answers, then the model is loaded.
+      // Verified live on tbr-llm02: GET /health needs NO api_key and returns
+      // {status, loaded, model, max_context, service:"strata"} - so readiness needs no secret.
+      // /v1/models, /props and /status all return 401 without a key.
+      "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "loaded" },
+      "load_path": "/load",                  // POST; also honours /v1/load
+      "unload_path": "/unload",              // POST; 409 while a request runs, ?wait=1 to wait
+      "log_path": "TODO-HOST:/path/to/strata-qwen38-flash-next.log"
+    },
+    {
+      "name": "maya-glm",
+      "adapter": "maya",
+      // VERIFIED (2026-10-28, user-created): maya-glm.service is a CONCRETE system unit,
+      // not the llm-engine@ template. Like maya-ds4 it does NOT start at boot and uses
+      // Restart=no, so the loader is the only thing that starts it. All engine flags live
+      // in the engine's own JSON; GLM-5.3 is launched by run-maya-maya-s-v2-iq2_xxs-hip.sh.
+      "unit": "maya-glm.service",
+      "unit_scope": "system",
+      "base_url": "http://127.0.0.1:8126",   // TODO-HOST: confirm during testing
+      "api_key_env": "LOADER_MAYA_API_KEY",
+      // Maya has no documented model-level load/unload: unit up == model usable.
+      "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "reachable" },
+      "load_path": null,
+      "unload_path": null,
+      "log_path": "TODO-HOST:/path/to/maya-glm-5.3-flash.log"
+    },
+    {
+      "name": "maya-ds4",
+      "adapter": "maya",
+      // VERIFIED (2026-10-28, user-created): concrete system unit, no boot start, Restart=no.
+      "unit": "maya-ds4.service",
+      "unit_scope": "system",                 // matches the strata.service precedent (topology B)
+      "base_url": "http://127.0.0.1:8125",    // NOT 8080: something else owns 0.0.0.0:8080 here
+      "api_key_env": "LOADER_MAYA_API_KEY",
+      "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "reachable" },
+      "load_path": null,
+      "unload_path": null,
+      "log_path": "TODO-HOST:/path/to/maya-deepseek-v4.1-flash.log"
+    }
+  ],
+
+  // The loader's own model list. It never advertises an engine's /v1/models: Strata
+  // documents that the `model` field is not matched at all ("one server serves one
+  // model"), so aliases have to live here.
+  "models": [
+    {
+      "id": "qwen3.8-flash-next-iq3_s",
+      "engine": "strata",
+      // Strata ignores the incoming `model` field ("one server serves one model"), but the
+      // config's model_name is the honest thing to forward.
+      "upstream_model": "qwen3.8-flash-next-iq3_s",
+      "owned_by": "strata",
+      "context_length": 262144        // verified: /health max_context and --max-context agree
+    },
+    {
+      // TODO: confirm the GLM engine - no maya GLM config exists on tbr-llm02 (see above).
+      "id": "glm-5.3-flash",
+      "engine": "maya-glm",
+      "upstream_model": "glm-5.3-flash",
+      "owned_by": "project-maya",
+      "context_length": null
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "engine": "maya-ds4",
+      "upstream_model": "deepseek-v4.1-flash",
+      "owned_by": "project-maya",
+      "context_length": null
+    }
+  ],
+
+  // Extra names clients may send for the same model. Mirrors Strata's own `aliases` idea,
+  // but applied by the loader so it works for every engine.
+  "aliases": {
+    "qwen": "qwen3.8-flash-next-iq3_s",
+    "qwen3.8-flash": "qwen3.8-flash-next-iq3_s",
+    "deepseek": "deepseek-v4.1-flash",
+    "glm": "glm-5.3-flash"
+  }
+}

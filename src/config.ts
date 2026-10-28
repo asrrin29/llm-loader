@@ -1,0 +1,307 @@
+// config.ts - load and strictly validate the loader configuration.
+//
+// Validation is deliberately strict and runs before the server binds: a typo in
+// an engine name or a model pointing at a nonexistent engine should stop startup
+// with a clear message, not surface as a confusing 500 later.
+import { readFile } from "node:fs/promises";
+
+export type AdapterName = "strata" | "maya";
+export type ReadyWhen = "loaded" | "reachable";
+
+export interface ListenConfig {
+  host: string;
+  port: number;
+  apiKey: string | string[] | null;
+}
+
+export interface PolicyConfig {
+  homeEngine: string | null;
+  guestIdleEvictS: number;
+  maxWaitS: number;
+  keepaliveCommentS: number;
+  readyPollS: number;
+  readyTimeoutS: Record<string, number>;
+  requiredMemMb: Record<string, number>;
+  reclaimTimeoutS: number;
+  startRetries: number;
+}
+
+export interface EngineConfig {
+  name: string;
+  adapter: AdapterName;
+  unit: string;
+  unitScope: "system" | "user";
+  baseUrl: string;
+  apiKeyEnv: string | null;
+  health: { stateUrl: string; modelsUrl: string; readyWhen: ReadyWhen };
+  loadPath: string | null;
+  unloadPath: string | null;
+  logPath: string | null;
+}
+
+export interface ModelConfig {
+  id: string;
+  engine: string;
+  upstreamModel: string;
+  ownedBy: string;
+  contextLength: number | null;
+}
+
+export interface LoaderConfig {
+  listen: ListenConfig;
+  policy: PolicyConfig;
+  engines: EngineConfig[];
+  models: ModelConfig[];
+  aliases: Record<string, string>;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(`config: ${message}`);
+    this.name = "ConfigError";
+  }
+}
+
+// Remove line and block comments that sit outside string literals, so a .jsonc
+// file can be handed straight to JSON.parse. Comments inside quoted values are
+// left alone (a model id may legitimately contain slashes).
+export function stripJsonComments(src: string): string {
+  let out = "";
+  let inString = false;
+  let inLine = false;
+  let inBlock = false;
+  let escaped = false;
+
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    const next = src[i + 1];
+
+    if (inLine) {
+      if (c === "\n") { inLine = false; out += c; }
+      continue;
+    }
+    if (inBlock) {
+      if (c === "*" && next === "/") { inBlock = false; i++; }
+      continue;
+    }
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') { inString = true; out += c; continue; }
+    if (c === "/" && next === "/") { inLine = true; i++; continue; }
+    if (c === "/" && next === "*") { inBlock = true; i++; continue; }
+    out += c;
+  }
+  return out;
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function req(obj: Record<string, unknown>, key: string, where: string): unknown {
+  if (!(key in obj) || obj[key] === undefined) throw new ConfigError(`${where}.${key} is required`);
+  return obj[key];
+}
+
+function str(v: unknown, where: string): string {
+  if (typeof v !== "string" || v.length === 0) throw new ConfigError(`${where} must be a non-empty string`);
+  return v;
+}
+
+function int(v: unknown, where: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) {
+    throw new ConfigError(`${where} must be an integer in [${min}, ${max}]`);
+  }
+  return v;
+}
+
+function port(v: unknown, where: string): number {
+  return int(v, where, 1, 65535);
+}
+
+/** Parse a numeric map keyed by engine name; unknown keys are an error, not a warning. */
+function engineNumberMap(
+  raw: unknown,
+  where: string,
+  engineNames: Set<string>,
+  min: number,
+  max: number,
+): Record<string, number> {
+  if (raw === undefined) return {};
+  if (!isObj(raw)) throw new ConfigError(`${where} must be an object`);
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!engineNames.has(k)) {
+      throw new ConfigError(`${where} has key "${k}" which is not a declared engine`);
+    }
+    out[k] = int(v, `${where}.${k}`, min, max);
+  }
+  return out;
+}
+
+function parseEngine(raw: unknown, index: number): EngineConfig {
+  const where = `engines[${index}]`;
+  if (!isObj(raw)) throw new ConfigError(`${where} must be an object`);
+
+  const name = str(req(raw, "name", where), `${where}.name`);
+  const adapter = str(req(raw, "adapter", where), `${where}.adapter`) as AdapterName;
+  if (adapter !== "strata" && adapter !== "maya") {
+    throw new ConfigError(`${where}.adapter must be "strata" or "maya", got "${adapter}"`);
+  }
+  const unitScope = (raw.unit_scope ?? "system") as EngineConfig["unitScope"];
+  if (unitScope !== "system" && unitScope !== "user") {
+    throw new ConfigError(`${where}.unit_scope must be "system" or "user"`);
+  }
+
+  const baseUrlRaw = str(req(raw, "base_url", where), `${where}.base_url`);
+  let url: URL;
+  try {
+    url = new URL(baseUrlRaw);
+  } catch {
+    throw new ConfigError(`${where}.base_url must be a valid URL, got "${baseUrlRaw}"`);
+  }
+  if (url.protocol !== "http:") {
+    throw new ConfigError(`${where}.base_url must use http:// (loopback upstreams), got "${baseUrlRaw}"`);
+  }
+
+  const healthRaw = req(raw, "health", where);
+  if (!isObj(healthRaw)) throw new ConfigError(`${where}.health must be an object`);
+  const readyWhen = str(req(healthRaw, "ready_when", `${where}.health`), `${where}.health.ready_when`) as ReadyWhen;
+  if (readyWhen !== "loaded" && readyWhen !== "reachable") {
+    throw new ConfigError(`${where}.health.ready_when must be "loaded" or "reachable"`);
+  }
+
+  return {
+    name,
+    adapter,
+    unit: str(req(raw, "unit", where), `${where}.unit`),
+    unitScope,
+    baseUrl: url.toString().replace(/\/$/, ""),
+    apiKeyEnv: raw.api_key_env === null || raw.api_key_env === undefined ? null : str(raw.api_key_env, `${where}.api_key_env`),
+    health: {
+      stateUrl: str(req(healthRaw, "state_url", `${where}.health`), `${where}.health.state_url`),
+      modelsUrl: str(req(healthRaw, "models_url", `${where}.health`), `${where}.health.models_url`),
+      readyWhen,
+    },
+    loadPath: raw.load_path === null || raw.load_path === undefined ? null : str(raw.load_path, `${where}.load_path`),
+    unloadPath: raw.unload_path === null || raw.unload_path === undefined ? null : str(raw.unload_path, `${where}.unload_path`),
+    logPath: raw.log_path === null || raw.log_path === undefined ? null : str(raw.log_path, `${where}.log_path`),
+  };
+}
+
+function parseModel(raw: unknown, index: number): ModelConfig {
+  const where = `models[${index}]`;
+  if (!isObj(raw)) throw new ConfigError(`${where} must be an object`);
+  const contextLength =
+    raw.context_length === null || raw.context_length === undefined
+      ? null
+      : int(raw.context_length, `${where}.context_length`, 1);
+  return {
+    id: str(req(raw, "id", where), `${where}.id`),
+    engine: str(req(raw, "engine", where), `${where}.engine`),
+    upstreamModel: str(req(raw, "upstream_model", where), `${where}.upstream_model`),
+    ownedBy: typeof raw.owned_by === "string" ? raw.owned_by : "local",
+    contextLength,
+  };
+}
+
+export function validateConfig(raw: unknown): LoaderConfig {
+  if (!isObj(raw)) throw new ConfigError("top level must be an object");
+
+  const listenRaw = req(raw, "listen", "config");
+  if (!isObj(listenRaw)) throw new ConfigError("listen must be an object");
+  const listen: ListenConfig = {
+    host: str(req(listenRaw, "host", "listen"), "listen.host"),
+    port: port(req(listenRaw, "port", "listen"), "listen.port"),
+    apiKey:
+      listenRaw.api_key === null || listenRaw.api_key === undefined
+        ? null
+        : Array.isArray(listenRaw.api_key)
+          ? listenRaw.api_key.map((k, i) => str(k, `listen.api_key[${i}]`))
+          : [str(listenRaw.api_key, "listen.api_key")],
+  };
+
+  const enginesRaw = req(raw, "engines", "config");
+  if (!Array.isArray(enginesRaw) || enginesRaw.length === 0) throw new ConfigError("engines must be a non-empty array");
+  const engines = enginesRaw.map(parseEngine);
+
+  const engineNames = new Set<string>();
+  for (const e of engines) {
+    if (engineNames.has(e.name)) throw new ConfigError(`duplicate engine name "${e.name}"`);
+    engineNames.add(e.name);
+    const ePort = new URL(e.baseUrl).port || "80";
+    if (Number(ePort) === listen.port) {
+      throw new ConfigError(
+        `engine "${e.name}" listens on port ${ePort}, which is the port the loader itself binds. ` +
+        `Move the engine to a different port (the loader owns ${listen.port}).`,
+      );
+    }
+  }
+
+  const modelsRaw = req(raw, "models", "config");
+  if (!Array.isArray(modelsRaw) || modelsRaw.length === 0) throw new ConfigError("models must be a non-empty array");
+  const models = modelsRaw.map(parseModel);
+  const modelIds = new Set<string>();
+  for (const m of models) {
+    if (modelIds.has(m.id)) throw new ConfigError(`duplicate model id "${m.id}"`);
+    modelIds.add(m.id);
+    if (!engineNames.has(m.engine)) {
+      throw new ConfigError(`model "${m.id}" references engine "${m.engine}" which is not declared`);
+    }
+  }
+
+  const aliases: Record<string, string> = {};
+  if (raw.aliases !== undefined) {
+    if (!isObj(raw.aliases)) throw new ConfigError("aliases must be an object");
+    for (const [alias, target] of Object.entries(raw.aliases)) {
+      const to = str(target, `aliases.${alias}`);
+      if (!modelIds.has(to)) throw new ConfigError(`alias "${alias}" points at unknown model "${to}"`);
+      if (modelIds.has(alias)) throw new ConfigError(`alias "${alias}" collides with a model id`);
+      aliases[alias] = to;
+    }
+  }
+
+  const policyRaw = isObj(raw.policy) ? raw.policy : {};
+  const homeEngine =
+    policyRaw.home_engine === null || policyRaw.home_engine === undefined
+      ? null
+      : str(policyRaw.home_engine, "policy.home_engine");
+  if (homeEngine !== null && !engineNames.has(homeEngine)) {
+    throw new ConfigError(`policy.home_engine "${homeEngine}" is not a declared engine`);
+  }
+
+  const policy: PolicyConfig = {
+    homeEngine,
+    guestIdleEvictS: int(policyRaw.guest_idle_evict_s ?? 600, "policy.guest_idle_evict_s", 0),
+    maxWaitS: int(policyRaw.max_wait_s ?? 0, "policy.max_wait_s", 0),
+    keepaliveCommentS: int(policyRaw.keepalive_comment_s ?? 15, "policy.keepalive_comment_s", 0),
+    readyPollS: int(policyRaw.ready_poll_s ?? 5, "policy.ready_poll_s", 1),
+    readyTimeoutS: engineNumberMap(policyRaw.ready_timeout_s, "policy.ready_timeout_s", engineNames, 1, 86400),
+    requiredMemMb: engineNumberMap(policyRaw.required_mem_mb, "policy.required_mem_mb", engineNames, 0, 1 << 22),
+    reclaimTimeoutS: int(policyRaw.reclaim_timeout_s ?? 120, "policy.reclaim_timeout_s", 0),
+    startRetries: int(policyRaw.start_retries ?? 1, "policy.start_retries", 0, 5),
+  };
+
+  return { listen, policy, engines, models, aliases };
+}
+
+export async function loadConfig(path: string): Promise<LoaderConfig> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (err) {
+    throw new ConfigError(`cannot read ${path}: ${(err as Error).message}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonComments(text));
+  } catch (err) {
+    throw new ConfigError(`${path} is not valid JSONC: ${(err as Error).message}`);
+  }
+  return validateConfig(parsed);
+}
