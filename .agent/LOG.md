@@ -141,3 +141,9 @@
 
 - action: fixed ERR_UNKNOWN_FILE_EXTENSION: host Node cannot run bare .ts; added bin/llm-loader version-detecting launcher, unit ExecStart now calls it; probe-host.sh gained a node section; test/launcher.test.ts covers the version matrix
 - next: on tbr-llm02: node -v, then re-run probe-host.sh node section; prefer installing Node 22.18+; re-copy bin/ and the unit, daemon-reload, restart
+
+## 2026-10-28T23:56:10Z
+
+- action: git repo initialised on main; 48a08e2 tree + 6cb0862 LICENSE/README; 99 tests green from a fresh clone; remote decided as GitHub (open source) per the git-hosting rule, not pushed yet
+- next: get explicit OK on host/account identifiers in 14 tracked files, then create asrrin29/llm-loader and push main
+     M .agent/LOG.md

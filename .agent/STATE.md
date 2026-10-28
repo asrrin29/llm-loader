@@ -16,7 +16,7 @@ name: design fully ratified; config schema drafted; awaiting host probe for TODO
 status: active
 
 ## Next Best Action
-- on tbr-llm02: node -v, then re-run probe-host.sh node section; prefer installing Node 22.18+; re-copy bin/ and the unit, daemon-reload, restart
+- get explicit OK on host/account identifiers in 14 tracked files, then create asrrin29/llm-loader and push main
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to
