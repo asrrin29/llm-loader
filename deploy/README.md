@@ -75,6 +75,10 @@ that probe actually reports. Do not ship the placeholders.
 
 ```sh
 sudo mkdir -p /opt/llm-loader /etc/llm-loader
+# --delete is deliberate: a stale src/*.ts left in the install tree keeps running
+# after a deploy that removed it upstream. It also means anything you place by
+# hand inside /opt/llm-loader is removed on the next deploy - do not put the
+# config, or a symlink to it, there. The config belongs in /etc/llm-loader.
 sudo rsync -a --delete --exclude '.agent' --exclude 'node_modules' ./ /opt/llm-loader/
 ls -l /opt/llm-loader/bin/llm-loader    # MUST be -rwxr-xr-x - see below
 node --version          # >= 22.6 to run at all; probe-host.sh gives the real answer
@@ -233,6 +237,16 @@ rather than returning 503.
 
 Then the dashboard passthrough: `http://<host>:8123/` serves the resident engine's
 UI. Which UI you see depends on which engine holds the GPUs, by design.
+
+The loader's **own** status page is `http://<host>:8123/loader/status` — engine bays,
+available memory, models, and the decisions behind recent starts and evictions. It has a
+permanent address precisely because `/` does not: when an engine is resident `/` belongs to
+that engine. `/loader/*` needs no API key.
+
+If you set `listen.api_key` and want the engine dashboard in a browser, the browser cannot
+send a `Bearer` header, so it will be refused at `/`. It will then show a login prompt —
+paste the key into either field. That is HTTP Basic, which the loader accepts alongside
+Bearer for exactly this case.
 
 ## Rolling back
 

@@ -43,18 +43,19 @@ User=asrrin29
 Group=asrrin29
 
 WorkingDirectory=/opt/llm-loader
-# The config path is the loader's only positional argument.
+# The config path is the loader's only positional argument, and it must be
+# absolute. Without it the loader falls back to a path relative to
+# WorkingDirectory, which turns "is the config missing" into a confusing error
+# pointing at a file that does exist elsewhere on the box.
 #
-# Do NOT call `node src/index.ts` directly here. The entrypoint is TypeScript and
-# Node gained a .ts loader in stages: no support before 22.6, opt-in via
-# --experimental-strip-types on 22.6-22.17 and 23.0-23.5, on by default from 22.18.
-# tbr-llm02 currently runs /usr/bin/node v22.22.1, which is in the last group, so a
-# direct node invocation happens to work today - but it hard-codes an assumption
-# about the interpreter into the unit. bin/llm-loader checks the installed version
-# instead, adds the flag only where that version needs it, and on an unsupported
-# version exits with a journal line naming the version it found rather than a
-# cryptic ERR_UNKNOWN_FILE_EXTENSION. That is what made a stale interpreter
-# diagnosable in one line of journal output.
+# Do NOT call `node src/index.ts` here. The entrypoint is TypeScript, and whether
+# an interpreter can load one is a property of that build, not of its version
+# number: tbr-llm02's /usr/bin/node reports v22.22.1 and REJECTS a bare .ts file,
+# while a v22.23.3 elsewhere accepts it unflagged. Any version comparison hard-coded
+# into this unit will eventually be wrong. bin/llm-loader instead probes the
+# interpreter it is about to use, adds --experimental-strip-types only if that
+# interpreter needs it, and on one that cannot load .ts at all exits with a journal
+# line naming it rather than a cryptic ERR_UNKNOWN_FILE_EXTENSION.
 ExecStart=/opt/llm-loader/bin/llm-loader /etc/llm-loader/loader.jsonc --log-level info
 
 # Engine API keys live here (mode 0600, root-owned), never in the config file.

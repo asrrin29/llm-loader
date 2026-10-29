@@ -63,7 +63,7 @@ interface Fixture {
   mem: { current: number };
 }
 
-async function startFixture(opts: { apiKey?: string | null; failMayaStart?: boolean } = {}): Promise<Fixture> {
+async function startFixture(opts: { apiKey?: string | null; failMayaStart?: boolean; failMem?: boolean } = {}): Promise<Fixture> {
   const strata = new FakeEngine({ modelLevel: true, modelName: "qwen-test", apiKey: STRATA_KEY, dashboard: true });
   const maya = new FakeEngine({ modelLevel: false, apiKey: null, dashboard: true });
   const strataPort = await strata.start();
@@ -116,7 +116,12 @@ async function startFixture(opts: { apiKey?: string | null; failMayaStart?: bool
   };
 
   const mem = { current: 60_000 };
-  const memReader: MemReader = { availableMb: async () => mem.current };
+  const memReader: MemReader = {
+    availableMb: async () => {
+      if (opts.failMem) throw new Error("cannot read /proc/meminfo");
+      return mem.current;
+    },
+  };
   const units = {
     strata: new FakeUnit(strata),
     maya: new FakeUnit(maya, { failStart: opts.failMayaStart }),
@@ -135,8 +140,11 @@ async function startFixture(opts: { apiKey?: string | null; failMayaStart?: bool
   });
 
   const events: Array<{ at: number; level: string; message: string }> = [];
-  const server = http.createServer((req, res) => void handleRequest(req, res, { config, scheduler, events }));
-  server.on("upgrade", (req, socket, head) => handleUpgrade(req, socket, head, { config, scheduler, events }));
+  // mem is passed to the handler too: /loader/status draws the same memory rail
+  // the scheduler is deciding on, and the fixture controls that number.
+  const deps = { config, scheduler, events, mem: memReader };
+  const server = http.createServer((req, res) => void handleRequest(req, res, deps));
+  server.on("upgrade", (req, socket, head) => handleUpgrade(req, socket, head, deps));
   // Same reason as FakeEngine.stop: the fixture's own fetch() sockets are
   // keep-alive, and server.close() would otherwise wait on them forever.
 
@@ -423,6 +431,104 @@ test("with api_key configured, /v1/* requires it and /health does not", async ()
     assert.equal((await f.request("/loader/state")).status, 200);
   } finally {
     await f.close();
+  }
+});
+
+test("a browser can open the keyed surface: Basic auth and a login challenge", async () => {
+  // Browsers cannot set an Authorization header by hand, so a Bearer-only
+  // challenge makes the engine dashboard at / unreachable from a browser even
+  // though it works from any API client. Basic is what opens the login box.
+  const f = await startFixture({ apiKey: "loader-key" });
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer loader-key" },
+      body: JSON.stringify({ model: "qwen-test", messages: [] }),
+    });
+
+    const anon = await f.request("/");
+    assert.equal(anon.status, 401);
+    const challenge = anon.headers.get("www-authenticate") ?? "";
+    assert.match(challenge, /Basic/, "must offer Basic so a browser shows a login prompt");
+    assert.match(challenge, /Bearer/, "and still name Bearer for API clients");
+
+    // What a browser sends after the user types the key into the password field.
+    const basic = "Basic " + Buffer.from(`user:loader-key`).toString("base64");
+    const viaBasic = await f.request("/", { headers: { authorization: basic } });
+    assert.equal(viaBasic.status, 200, `expected the dashboard via Basic, got ${viaBasic.status}`);
+    assert.match(viaBasic.body, /fake engine dashboard/);
+
+    // Which field the key goes in is not knowable from a browser dialog, so all
+    // three spellings a person might try have to work. `-u key:` was a 401 until
+    // this was checked against a running server rather than assumed.
+    const b64 = (s: string) => "Basic " + Buffer.from(s).toString("base64");
+    for (const spelling of ["loader-key", "user:loader-key", "loader-key:", "loader-key:x"]) {
+      const r = await f.request("/", { headers: { authorization: b64(spelling) } });
+      assert.equal(r.status, 200, `expected 200 for Basic "${spelling}", got ${r.status}`);
+    }
+
+    const wrong = "Basic " + Buffer.from("user:nope").toString("base64");
+    assert.equal((await f.request("/", { headers: { authorization: wrong } })).status, 401);
+
+    // Not valid base64 - must be refused, not treated as a credential.
+    assert.equal((await f.request("/", { headers: { authorization: "Basic !!!" } })).status, 401);
+  } finally {
+    await f.close();
+  }
+});
+
+test("/loader/status is the loader's page even while an engine is resident", async () => {
+  // The real gap: `/` is the *engine's* dashboard when one is resident, so with
+  // a home engine enabled at boot the loader's own page had no address. It only
+  // appeared while nothing was loaded - which on this host is almost never.
+  const f = await startFixture();
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [] }),
+    });
+    assert.equal(f.scheduler.status().resident, "strata", "fixture must have an engine resident");
+
+    // `/` belongs to the engine; /loader/status belongs to the loader.
+    const enginePage = await f.request("/");
+    assert.match(enginePage.body, /fake engine dashboard/);
+
+    const loaderPage = await f.request("/loader/status");
+    assert.equal(loaderPage.status, 200);
+    assert.match(loaderPage.headers.get("content-type") ?? "", /text\/html/);
+    assert.match(loaderPage.body, /strata is holding the hardware/);
+    assert.match(loaderPage.body, /Engine bays/);
+
+    // The memory rail uses the fixture's own controlled figure (60_000 MB).
+    assert.match(loaderPage.body, /Memory available/);
+    assert.match(loaderPage.body, /58\.6 GB free/);
+
+    // And the two surfaces link to each other, since neither can be guessed.
+    assert.match(loaderPage.body, /href="\/"/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("/loader/status needs no key, and still renders when the memory probe fails", async () => {
+  // Diagnostic surface: a page that 500s because /proc/meminfo was unreadable is
+  // worse than one missing a bar.
+  const keyed = await startFixture({ apiKey: "loader-key" });
+  try {
+    assert.equal((await keyed.request("/loader/status")).status, 200, "unauthenticated like the rest of /loader/*");
+  } finally {
+    await keyed.close();
+  }
+
+  const broken = await startFixture({ failMem: true });
+  try {
+    const page = await broken.request("/loader/status");
+    assert.equal(page.status, 200, "a failed memory probe must not fail the page");
+    assert.match(page.body, /Engine bays/, "the rest of the page must still render");
+    assert.doesNotMatch(page.body, /Memory available/, "the rail is omitted, not drawn with a bad number");
+  } finally {
+    await broken.close();
   }
 });
 

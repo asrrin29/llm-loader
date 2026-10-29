@@ -4,7 +4,8 @@
 // This file owns process-level concerns only: startup order, signal handling, and
 // making sure that on shutdown we do not orphan an engine holding 60 GB.
 import http from "node:http";
-import { loadConfig, ConfigError } from "./config.ts";
+import { existsSync } from "node:fs";
+import { loadConfig, resolveConfigPath, ConfigError } from "./config.ts";
 import { Scheduler } from "./scheduler.ts";
 import { createAdapter, warnOnAdapterGaps, resolveApiKey, type FetchFn } from "./adapters.ts";
 import { Systemctl, defaultExec } from "./systemd.ts";
@@ -23,6 +24,7 @@ function usage(): string {
 }
 
 interface CliOptions {
+  /** Empty means "not given on the command line"; see resolveConfigPath. */
   configPath: string;
   logLevel: Level;
   logToStdout: boolean;
@@ -30,7 +32,7 @@ interface CliOptions {
 }
 
 export function parseArgs(argv: string[]): CliOptions {
-  const opts: CliOptions = { configPath: "loader.jsonc", logLevel: "info", logToStdout: false, help: false };
+  const opts: CliOptions = { configPath: "", logLevel: "info", logToStdout: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") opts.help = true;
@@ -56,6 +58,16 @@ async function main(): Promise<void> {
     return;
   }
 
+  let configPath: string;
+  try {
+    configPath = resolveConfigPath(opts.configPath, existsSync);
+  } catch (err) {
+    // A missing config is a usage error, not a crash: say what was tried.
+    process.stderr.write(`${(err as Error).message}\n\n${usage()}`);
+    process.exit(2);
+    return;
+  }
+
   if (opts.logToStdout) {
     // journald captures stdout for this unit; keep the stream switch explicit
     // rather than reassigning console internals.
@@ -65,9 +77,9 @@ async function main(): Promise<void> {
   }
   setLogLevel(opts.logLevel);
 
-  const config = await loadConfig(opts.configPath);
+  const config = await loadConfig(configPath);
   info("config loaded", {
-    path: opts.configPath,
+    path: configPath,
     engines: config.engines.map((e) => e.name).join(","),
     models: config.models.length,
     listen: `${config.listen.host}:${config.listen.port}`,
@@ -86,7 +98,9 @@ async function main(): Promise<void> {
   warnOnAdapterGaps([...scheduler.engines.values()].map((e) => e.adapter));
 
   const events: RequestDeps["events"] = [];
-  const deps: RequestDeps = { config, scheduler, events };
+  // Passed to the status page so it can show the same number the scheduler is
+  // deciding on. Optional at the type level; here it always exists.
+  const deps: RequestDeps = { config, scheduler, events, mem };
 
   const server = http.createServer((req, res) => {
     void handleRequest(req, res, deps).catch((err) => {

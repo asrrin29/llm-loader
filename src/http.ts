@@ -18,6 +18,12 @@ import { info, warn, debug } from "./log.ts";
 export interface RequestDeps {
   config: LoaderConfig;
   scheduler: Scheduler;
+  /**
+   * Read-only memory probe, used only to draw the memory rail on the status
+   * page. Optional so a caller with no /proc access still gets a page: the rail
+   * is omitted rather than the request failing.
+   */
+  mem?: { availableMb(): Promise<number> };
   /** Recent lifecycle decisions, newest first, for /loader/events. */
   events: Array<{ at: number; level: string; message: string; fields?: Record<string, unknown> }>;
 }
@@ -32,6 +38,46 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * Decode the credential out of an `Authorization: Basic` header.
+ *
+ * Browsers cannot set an Authorization header by hand, so without Basic the
+ * loader's keyed surface (notably `/`, the engine dashboard) is unreachable from
+ * a browser at all. Basic is no weaker than Bearer here: both send the key in
+ * cleartext over plain HTTP, and the deployment is loopback by default.
+ *
+ * Which half of the credential is the key? A browser always sends `user:pass`,
+ * and the dialog gives no hint which half this key belongs in, so BOTH halves
+ * are offered as candidates. Observed on a running server rather than assumed:
+ * taking only the part after the colon made `-u key:` a 401 while `-u :key`
+ * worked, and preferring the password half made `-u key:junk` a 401 too.
+ *
+ * Returning every candidate rather than guessing one also keeps the choice out
+ * of this function: the caller compares each against the configured keys.
+ */
+function basicCandidates(headerValue: string): string[] {
+  const encoded = headerValue.slice(6).trim();
+  if (!encoded) return [];
+  // No try/catch: Node's base64 decoding is lenient rather than strict - it
+  // ignores invalid characters and yields an empty or mojibake string (checked:
+  // "!!!" -> "", "not base64!!" -> bytes that match nothing). So malformed input
+  // cannot throw here; it either filters out below or simply fails to match a
+  // key. Both end in the same 401.
+  const decoded = Buffer.from(encoded, "base64").toString("utf8");
+  const colon = decoded.indexOf(":");
+  const parts = colon === -1 ? [decoded] : [decoded.slice(0, colon), decoded.slice(colon + 1)];
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+/**
+ * Both challenges in one field-line is valid HTTP (RFC 9110 permits a
+ * comma-separated list of auth-schemes), and Node joins an array header to this
+ * same form - verified locally rather than assumed. Bearer keeps API clients
+ * pointed at the scheme this service is designed around; Basic is what makes a
+ * browser open a login box.
+ */
+const AUTH_CHALLENGE = 'Basic realm="llm-loader", Bearer';
+
 export function authorize(req: IncomingMessage, config: LoaderConfig): { ok: boolean; reason?: string } {
   const keys = config.listen.apiKey;
   if (!keys || keys.length === 0) return { ok: true };
@@ -40,6 +86,10 @@ export function authorize(req: IncomingMessage, config: LoaderConfig): { ok: boo
   let supplied = "";
   if (typeof header === "string" && header.toLowerCase().startsWith("bearer ")) {
     supplied = header.slice(7).trim();
+  } else if (typeof header === "string" && header.toLowerCase().startsWith("basic ")) {
+    const candidates = basicCandidates(header);
+    if (candidates.some((c) => keys.some((k) => timingSafeEqualStr(c, k)))) return { ok: true };
+    return { ok: false, reason: candidates.length ? "invalid API key" : "malformed Basic credential" };
   }
   if (!supplied) {
     // Some clients send x-api-key (Anthropic convention) - accept it too.
@@ -231,7 +281,7 @@ export async function handleRequest(
   if (!isLoaderOwned) {
     const auth = authorize(req, deps.config);
     if (!auth.ok) {
-      json(res, 401, errorBody(`unauthorized: ${auth.reason}`), { "www-authenticate": "Bearer" });
+      json(res, 401, errorBody(`unauthorized: ${auth.reason}`), { "www-authenticate": AUTH_CHALLENGE });
       return;
     }
   }
@@ -255,6 +305,28 @@ export async function handleRequest(
 
     if (path === "/loader/events") {
       json(res, 200, { events: deps.events.slice(0, 100) });
+      return;
+    }
+
+    if (path === "/loader/status") {
+      // The loader's own page, at a permanent address. `/` cannot be that
+      // address: when an engine is resident `/` is *that engine's* dashboard, so
+      // with a home engine enabled at boot the loader's page was unreachable in
+      // practice - it only appeared while nothing was loaded. Under the /loader/
+      // prefix it is also unauthenticated, like the rest of the diagnostic
+      // surface (see the note above the auth gate), which is what makes it
+      // reachable from a browser with no key at all.
+      let memAvailableMb: number | null = null;
+      try {
+        memAvailableMb = (await deps.mem?.availableMb()) ?? null;
+      } catch (err) {
+        // A status page that 500s because it could not read /proc/meminfo is
+        // worse than one missing a bar. Log it, serve the page.
+        warn("status page: memory probe failed", { error: (err as Error).message });
+      }
+      const html = statusPage(deps.scheduler, deps.events, memAvailableMb);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": Buffer.byteLength(html) });
+      res.end(html);
       return;
     }
 

@@ -2,7 +2,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { stripJsonComments, validateConfig, loadConfig, ConfigError } from "../src/config.ts";
+import {
+  stripJsonComments,
+  validateConfig,
+  loadConfig,
+  resolveConfigPath,
+  ConfigError,
+} from "../src/config.ts";
 
 // A minimal but complete config, used as a base for mutation tests.
 function baseConfig() {
@@ -200,4 +206,44 @@ test("missing required fields name the exact path", () => {
 
 test("loadConfig reports unreadable files as ConfigError", async () => {
   await assert.rejects(() => loadConfig("/nonexistent/loader.jsonc"), ConfigError);
+});
+
+// ---- config path resolution (no argument on the command line) --------------
+
+test("an explicit path always wins", () => {
+  const exists = () => true;
+  assert.equal(resolveConfigPath("/etc/llm-loader/loader.jsonc", exists), "/etc/llm-loader/loader.jsonc");
+});
+
+test("with no argument, a local loader.jsonc is used first", () => {
+  // Development case: running from the checkout should not pick up an installed
+  // config that happens to exist on the same machine.
+  const seen: string[] = [];
+  const exists = (p: string) => {
+    seen.push(p);
+    return p === "loader.jsonc";
+  };
+  assert.equal(resolveConfigPath("", exists), "loader.jsonc");
+  assert.deepEqual(seen, ["loader.jsonc"], "must stop at the first hit");
+});
+
+test("with no argument, the installed config is found at /etc/llm-loader", () => {
+  // The deployed case. Before this, the default was the bare relative name, so
+  // under systemd it resolved against WorkingDirectory and failed with ENOENT
+  // against a config that plainly exists - which is what led to hand-symlinking
+  // the config into the install tree, where the next rsync --delete removed it.
+  const exists = (p: string) => p === "/etc/llm-loader/loader.jsonc";
+  assert.equal(resolveConfigPath("", exists), "/etc/llm-loader/loader.jsonc");
+});
+
+test("when nothing is found, the error names every path tried", () => {
+  assert.throws(
+    () => resolveConfigPath("", () => false),
+    (err: Error) => {
+      assert.match(err.message, /loader\.jsonc/);
+      assert.match(err.message, /\/etc\/llm-loader\/loader\.jsonc/);
+      assert.match(err.message, /Pass the path explicitly/);
+      return true;
+    },
+  );
 });

@@ -1,4 +1,5 @@
-// status-page.ts - the loader's own page, served at / when no engine is resident.
+// status-page.ts - the loader's own page, served at /loader/status, and at /
+// when no engine is resident.
 //
 // Design note: this is an instrument panel, not a marketing page. The thing that
 // actually governs this machine is RAM, so the page leads with the memory rail
@@ -218,6 +219,9 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
   <div class="actions">
     <button class="btn btn-danger" id="evict">Release the engine</button>
     <button class="btn" id="reload">Refresh</button>
+    ${residentName
+      ? `<a class="btn" href="/">Open ${escapeHtml(residentName)}'s dashboard</a>`
+      : ""}
   </div>
 
   <h2>Models</h2>
@@ -229,7 +233,8 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
   <h2>API</h2>
   <p class="dim mono" style="font-size:.8rem">
     OpenAI-compatible base URL: <code>/v1</code> (this host) ·
-    state: <code>/loader/state</code> · events: <code>/loader/events</code>
+    state: <code>/loader/state</code> · events: <code>/loader/events</code> ·
+    this page: <code>/loader/status</code>
   </p>
 </div>
 <script>

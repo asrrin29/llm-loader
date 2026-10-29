@@ -201,3 +201,9 @@
 - action: closed T26: src/index.ts: positional config path, --help/--log-level/--log-to-stdout, SIGTERM+SIGINT graceful shutdown, idle timers wired to the scheduler
      M .agent/LOG.md
      M .agent/TODO.md
+
+## 2026-10-29T02:14:32Z
+
+- action: launcher no longer trusts version strings; probes the interpreter for .ts support. Fixed a probe-dir leak caught by the new cleanup test. 92/92 pass, pushed e823551
+- next: user must re-sync /opt/llm-loader and restart llm-loader; expect 'mode=flag' in the journal on tbr-llm02
+     M .agent/LOG.md

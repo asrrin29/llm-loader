@@ -28,14 +28,21 @@ llm-loader keeps that switch invisible:
 | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` | the engine that owns the requested model |
 | `/v1/models` | loader — the merged list across engines |
 | `/health`, `/loader/*`, `/favicon.ico` | loader |
+| `/loader/status` | loader — its own status page, **always** available |
 | `/`, and anything else including WebSocket upgrades | the resident engine's own dashboard |
 
-Loader-owned control surface:
+Loader-owned control surface. These need no API key on purpose: they are how you find
+out why something is refusing to load, so gating them would defeat the point.
 
-- `GET /loader/state` — engines, readiness, what is loaded, timers
-- `GET /loader/events` — SSE stream of routing and lifecycle events
+- `GET /loader/status` — the status page: engine bays, memory, models, recent decisions
+- `GET /loader/state` — the same facts as JSON
+- `GET /loader/events` — recent lifecycle decisions
 - `POST /loader/switch` — move to a named engine
 - `POST /loader/evict` — stop a guest and reclaim its memory
+
+`/` is the resident engine's dashboard, so it is not a stable address for the loader's
+own page — it changes depending on what is loaded, and it requires the API key. Use
+`/loader/status` for the loader.
 
 ## Waiting politely, instead of failing
 
@@ -57,6 +64,13 @@ The loader owns upstream credentials. Client `Authorization` is checked against
 `listen.api_key` (unset means no auth) and is **not** forwarded upstream; the engine's
 own key is injected from `api_key_env`. A client token therefore cannot leak into an
 engine's logs, and engines never need to trust the client. Loopback binds by default.
+
+Both `Bearer` and HTTP `Basic` are accepted. Basic exists for one reason: a browser
+cannot set an `Authorization` header by hand, so without it the engine dashboard at `/`
+is unreachable from a browser even though it works from any API client. A 401 offers
+both challenges, which makes the browser show a login box — paste the key into either
+field. It is no weaker than Bearer here: both send the key in cleartext, and the
+deployment is loopback by default.
 
 ## Adapters
 
@@ -85,7 +99,7 @@ export STRATA_API_KEY=...                     # referenced by api_key_env, never
 ./bin/llm-loader loader.config.jsonc
 ```
 
-Then: `curl localhost:8123/v1/models`, and open `http://localhost:8123/` for the status
+Then: `curl localhost:8123/v1/models`, and open `http://localhost:8123/loader/status` for the status
 page. Flags: `--help`, `--log-level <level>`, `--log-to-stdout`.
 
 `loader.example.jsonc` is commented and is the reference for every key. Config is JSONC —
