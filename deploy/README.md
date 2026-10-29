@@ -1,4 +1,4 @@
-# Deploying llm-loader on tbr-llm02
+# Deploying llm-loader
 
 Topology B from PLAN.md: the loader is one system service; the engines stay as their
 own system units (`strata.service`, `maya-glm.service`, `maya-ds4.service`) and the
@@ -9,6 +9,12 @@ engine mid-generation because the engines are not in the loader's cgroup.
 Everything below runs on the GPU host as a user with sudo. Paths assume the tree is
 installed at `/opt/llm-loader`; change `WorkingDirectory`/`ExecStart` and
 `Documentation` together if you install elsewhere.
+
+The concrete values throughout - `asrrin29` as the service user, the unit names, the
+memory figures, the paths under `/mnt` - are from **one specific AMD ROCm box**
+(`tbr-llm02`) that this was deployed onto, not defaults to copy blindly. Where a value
+is host-specific it is marked, and `tools/probe-host.sh` exists to replace the guess
+with a measurement. The procedure itself is not host-specific.
 
 ## What is in this directory
 
@@ -144,17 +150,27 @@ sudo chgrp asrrin29 /etc/llm-loader/loader.jsonc
 ```
 
 Then confirm no placeholders survived the edit. They parse as ordinary strings, so the loader
-starts happily with a fake log path and a wrong port and fails later, far from the cause:
+starts happily with a fake log path and a wrong port and fails later, far from the cause.
+
+Check for placeholders in a **value** position, not for the string anywhere: the comments
+that explain each field say `TODO-HOST` themselves, and they survive a copy, so a bare
+grep always matches and tells you nothing.
 
 ```sh
-grep -n 'TODO-HOST' /etc/llm-loader/loader.jsonc   # must print nothing
+grep -nE ':[[:space:]]*"[^"]*TODO-HOST' /etc/llm-loader/loader.jsonc   # must print nothing
 ```
 
-Before starting anything, confirm the config parses and the units are the real ones:
+Also confirm no key appears twice in one block. JSON keeps the last value and reports
+nothing, so an earlier one is discarded silently - and this project's own example config
+had exactly that, a real log path overwritten by a placeholder written below it. The
+loader now rejects such a config at startup and names the line; to see it before starting:
 
 ```sh
 /opt/llm-loader/bin/llm-loader /etc/llm-loader/loader.jsonc --log-level debug
 ```
+
+That foreground run is the check that catches everything else too: an unreadable config,
+a bad port, a missing memory floor. It exits before binding the port.
 
 Use `bin/llm-loader` for every manual run, not `node src/index.ts` - the two are not
 the same command on a host whose Node needs the flag.
@@ -275,7 +291,44 @@ curl -s localhost:8123/v1/chat/completions -H 'content-type: application/json' \
 The second call is the one that matters: it should sit in `warming`, emit SSE
 comment lines while the engine loads, then answer. A cold DeepSeek-class load takes
 minutes; that is expected, and `max_wait_s: 0` means the request waits for it
-rather than returning 503.
+rather than returning 503. Judge it by the journal, not by how long `curl` hangs.
+
+### Verifying a swap between engines
+
+The order of the journal lines is the whole test. `stopping` must come **before**
+`starting`:
+
+```sh
+journalctl -u llm-loader -f
+```
+
+```
+msg="engine already resident at startup" engine=strata model=...   # boot-loaded engine adopted
+msg="stopping engine" engine=strata reason="swap to <model>" inFlight=0
+msg="engine ready" engine=maya-glm ms=...
+```
+
+Confirm what the loader believes, including the memory numbers it compares when it
+decides whether a swap may proceed:
+
+```sh
+curl -s localhost:8123/loader/state | jq '{resident, memory, engines: [.engines[] | {name, state, memoryFloorMb}]}'
+```
+
+And at the unit level, which needs no elevation:
+
+```sh
+systemctl is-active strata.service maya-glm.service maya-ds4.service
+```
+
+Reading a failure: the error names whichever engine is *failing to start*, which is
+not necessarily the one at fault. A unit left in `failed` after `StartLimitBurst`
+attempts will not start again until the counter is cleared - a real trap when
+retesting after fixing a config:
+
+```sh
+systemctl reset-failed maya-glm.service maya-ds4.service
+```
 
 Then the dashboard passthrough: `http://<host>:8123/` serves the resident engine's
 UI. Which UI you see depends on which engine holds the GPUs, by design.

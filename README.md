@@ -31,14 +31,23 @@ llm-loader keeps that switch invisible:
 | `/loader/status` | loader — its own status page, **always** available |
 | `/`, and anything else including WebSocket upgrades | the resident engine's own dashboard |
 
-Loader-owned control surface. These need no API key on purpose: they are how you find
-out why something is refusing to load, so gating them would defeat the point.
+Keyless by design. These are how you find out why something is refusing to load, so
+gating them would defeat the point:
 
 - `GET /loader/status` — the status page: engine bays, memory, models, recent decisions
-- `GET /loader/state` — the same facts as JSON
+- `GET /loader/state` — the same facts as JSON, including each engine's memory floor and
+  the live `MemAvailable` those floors are compared against
 - `GET /loader/events` — recent lifecycle decisions
 - `POST /loader/switch` — move to a named engine
 - `POST /loader/evict` — stop a guest and reclaim its memory
+- `GET /health` — resident engine and engine count
+- `GET /v1/models` — the merged model list, since clients are meant to read it before
+  choosing a model
+
+That last pair is a deliberate tradeoff rather than an oversight, and it is only safe
+because the default bind is loopback. On a non-loopback bind, an unauthenticated
+`/v1/models` advertises your whole model inventory to anyone who can reach the port.
+`/v1/chat/completions` and the engine dashboards always require the key.
 
 `/` is the resident engine's dashboard, so it is not a stable address for the loader's
 own page — it changes depending on what is loaded, and it requires the API key. Use
@@ -95,9 +104,14 @@ which is the first question whenever a `.ts` entrypoint misbehaves.
 
 ```sh
 cp loader.example.jsonc loader.config.jsonc   # edit the TODO-HOST values
-export STRATA_API_KEY=...                     # referenced by api_key_env, never stored in config
+export LOADER_STRATA_API_KEY=...              # the name in api_key_env; never stored in the config
+export LOADER_MAYA_API_KEY=...
 ./bin/llm-loader loader.config.jsonc
 ```
+
+The name in `api_key_env` is the name the loader reads from its own environment — set
+that exact variable, or the engine is started without a key and every upstream call
+returns 401 far from the cause.
 
 Then: `curl localhost:8123/v1/models`, and open `http://localhost:8123/loader/status` for the status
 page. Flags: `--help`, `--log-level <level>`, `--log-to-stdout`.
@@ -106,8 +120,10 @@ page. Flags: `--help`, `--log-level <level>`, `--log-to-stdout`.
 `//` comments are stripped before parsing. Values marked `TODO-HOST` are facts about your
 GPU box; `tools/probe-host.sh` is written to confirm them rather than let you guess.
 
-Starting engines requires the loader's service user to be able to run `systemctl
-start/stop/restart` on the named units — see `deploy/sudoers.d/llm-loader`.
+Starting engines requires the loader's service user to be able to run `systemctl start`
+and `systemctl stop` on the named units — see `deploy/sudoers.d/llm-loader`. `restart`
+is deliberately **not** in the grant: teardown here is drain → stop → wait for memory →
+start, and a `restart` would skip the memory wait.
 
 ## Tests
 
@@ -115,10 +131,20 @@ start/stop/restart` on the named units — see `deploy/sudoers.d/llm-loader`.
 npm test        # node --test 'test/*.test.ts'
 ```
 
-99 tests, no network and no GPU required: routing, auth, config validation, scheduler
-state machine, proxy semantics (streaming, token counts, client-disconnect aborts, one
-transparent retry), the launcher's version matrix, systemd unit and sudoers shape, and
-end-to-end against fake engines.
+`npm test` reports the count; it is deliberately not quoted here, because a number in a
+README goes stale on the next commit and this one already did once. What it covers:
+routing, auth, config validation, the scheduler state machine, proxy semantics
+(streaming, token counts, client-disconnect aborts, one transparent retry), the
+launcher's version matrix, systemd unit and sudoers shape, and end-to-end behaviour
+against fake engines.
+
+No GPU, no systemd, and no network beyond loopback. Every host-dependent boundary is
+injected rather than called directly — `fetch`, the `systemctl` exec, `/proc/meminfo`,
+the clock, and `journalctl` — which is what lets the whole lifecycle be tested in a
+docker container that has none of those things. The tradeoff is that a test which
+forgets to inject one silently tests the host instead of the code; when a suite
+behaves differently on your machine than on the GPU box, that is the first thing to
+check.
 
 `test/source.test.ts` is unusual and deliberate: it asserts source-level invariants over
 `src/` — no TypeScript parameter properties, and similar constructs that Node's
@@ -137,13 +163,16 @@ systemctl calls fails a test rather than silently falling outside the grant.
 
 ## Status
 
-`0.1.0` — implemented and covered by 99 tests, **not yet deployed**. It is designed
-against one real AMD ROCm host running two engines, and every host fact in it came from
-probing that machine rather than from assumption. What has not happened yet is the first
-deployment, so the behaviour that only shows up under real GPU memory pressure — cold
-loads measured in minutes, the swap under load, reclaim timing — is unverified in anger.
-Treat the routing, lifecycle and auth behaviour as settled and the performance envelope
-as unmeasured.
+`0.1.0` — running in production on the AMD ROCm host it was designed for. Every host
+fact in it came from probing that machine rather than from assumption, and the bugs it
+has since found were all found by that difference: an engine loaded at boot that the
+scheduler could not see, a memory floor silently set to zero, a config value overwritten
+by a duplicate key. Those are fixed and covered.
+
+What is still unmeasured is performance under sustained load — swap latency while a
+request is in flight, reclaim timing with real model sizes, behaviour with more than two
+engines. Treat routing, lifecycle and auth as settled; treat the performance envelope as
+untuned.
 
 The adapter set is exactly `strata` and `maya`; it is not general.
 

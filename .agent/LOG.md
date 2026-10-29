@@ -219,3 +219,9 @@
 - action: Startup adoption reported an already-loaded engine but never set scheduler.resident, so acquire() skipped stopEngine - and with it the memory floor. Fixed via Scheduler.adoptResident() called before listen(). Also: maya-glm missing from required_mem_mb, tailLog swallowed unreadable logs, tailLog off-by-one. 107/107 pass, pushed 2115c1d
 - next: user redeploys and switches engines: expect 'stopping engine ... reason=swap to <model>' BEFORE 'starting engine', and /loader/state to show resident flip
      M .agent/LOG.md
+
+## 2026-10-29T20:10:26Z
+
+- action: Engine log failure had two stacked causes: ~ not expanded by Node, and log_path declared twice in the example config (JSON silently kept the placeholder over the real path). Default is now the journal (log_path null); expandHome for leading ~; loadConfig rejects duplicate keys naming the line. Also fixed stripJsonComments collapsing block-comment lines. 118 pass, pushed ceb6f7c
+- next: user redeploys and re-runs the swap; if the engine error now shows '(no journal entries ...)' the service user likely needs the adm group
+     M .agent/LOG.md

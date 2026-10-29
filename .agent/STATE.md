@@ -11,16 +11,17 @@ evicted, and the whole thing runs as a systemd service on Ubuntu 26.04 that star
 controlled with systemctl.
 
 ## Phase
-phase: 3
-name: implemented and unit-tested (99 pass); published to a private GitHub repo; NOT yet deployed to the host
+phase: 4
+name: deployed and running on the host; bugs found there are fixed and covered; docs brought in line
 status: active
 
-Note: the phase:2 line above this was stale for some time - it said "awaiting host probe"
-long after the probe ran and long after src/ was written. If a line in this file contradicts
-the tree, trust the tree and correct the line.
+Note: this line has been stale twice - once saying "awaiting host probe" long after the
+probe ran, once saying "NOT yet deployed" after the first deploy. If a line here
+contradicts the tree or the running service, trust the tree and correct the line.
+Test counts are deliberately not written here: they went stale the day they were recorded.
 
 ## Next Best Action
-- user redeploys and switches engines: expect 'stopping engine ... reason=swap to <model>' BEFORE 'starting engine', and /loader/state to show resident flip
+- user redeploys and re-runs the swap; if the engine error now shows '(no journal entries ...)' the service user likely needs the adm group
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to

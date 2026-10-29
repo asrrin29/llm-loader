@@ -258,9 +258,10 @@ test("expandHome only touches a leading ~", () => {
   // A config value is not a shell word, and Node's fs does not expand ~ - it
   // reads a path literally named "~". Someone writing what they would type at a
   // prompt should get the path they meant, and a ~ inside a filename must stay put.
-  const env = { HOME: "/home/asrrin29" } as NodeJS.ProcessEnv;
-  assert.equal(expandHome("~/maya.log", env), "/home/asrrin29/maya.log");
-  assert.equal(expandHome("~", env), "/home/asrrin29");
+  // A made-up home: what is under test is the substitution, not any real account.
+  const env = { HOME: "/home/someone" } as NodeJS.ProcessEnv;
+  assert.equal(expandHome("~/maya.log", env), "/home/someone/maya.log");
+  assert.equal(expandHome("~", env), "/home/someone");
   assert.equal(expandHome("/already/absolute.log", env), "/already/absolute.log");
   assert.equal(expandHome("./relative.log", env), "./relative.log");
   assert.equal(expandHome("logs/m~y.log", env), "logs/m~y.log", "~ mid-path is part of the name");
