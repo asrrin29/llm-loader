@@ -186,24 +186,67 @@ test("probe hits the configured state_url, not a hardcoded path", async () => {
   assert.match(calls[0].url, /\/status$/);
 });
 
-test("tailLog is empty when no log path is configured", async () => {
-  const { fetchFn } = fakeFetch(() => json(200, {}));
-  const adapter = createAdapter(STRATA, { fetchFn });
-  assert.equal(await adapter.tailLog(20), "");
+test("tailLog falls back to the journal when no log path is configured", async () => {
+  // An engine the loader starts with systemctl already has its output in the
+  // journal. Requiring a path to tail there invited every failure mode of a path:
+  // a TODO-HOST placeholder, a ~ Node will not expand, a file the unit never
+  // writes. journalctl -u <unit> needs none of them and is pre-filtered to the
+  // right process, so it is the default; an explicit log_path still wins.
+  const calls: string[][] = [];
+  const runCommand = async (_file: string, args: string[]) => {
+    calls.push(args);
+    return { code: 0, stdout: "maya: CUDA OOM\n", stderr: "" };
+  };
+  const adapter = createAdapter(STRATA, { fetchFn: async () => json(200, {}), runCommand });
+  const tail = await adapter.tailLog(20);
+  assert.equal(tail, "maya: CUDA OOM");
+  assert.deepEqual(calls[0], [
+    "-u", "strata.service", "-n", "20", "--no-pager", "-o", "short-iso",
+  ]);
 });
 
-test("tailLog says why a configured log could not be read", async () => {
-  // This is the case on the host: log_path is still a "TODO-HOST:/path/..."
-  // placeholder for the Maya engines. Returning "" silently meant an engine that
-  // died during startup produced an error with no log and no hint that a log was
-  // configured. The scheduler appends whatever this returns under a "--- engine
-  // log ---" heading, so the reason has to be in the string.
+test("journal fallback uses --user for user-scope units", async () => {
+  // Without --user, journalctl reads the system journal and finds nothing for a
+  // user unit - a silently empty log for a unit that logged plenty.
+  const calls: string[][] = [];
+  const runCommand = async (_f: string, args: string[]) => {
+    calls.push(args);
+    return { code: 0, stdout: "x\n", stderr: "" };
+  };
+  const adapter = createAdapter({ ...MAYA, unitScope: "user" }, {
+    fetchFn: async () => json(200, {}),
+    runCommand,
+  });
+  await adapter.tailLog(5);
+  assert.equal(calls[0][0], "--user");
+  assert.ok(calls[0].includes(MAYA.unit), "must still name the unit");
+});
+
+test("journal fallback explains an empty journal instead of echoing its sentinel", async () => {
+  // journalctl prints "-- No entries --" with exit code 0. That is a journal-
+  // internal phrase; an operator opening an engine error expects engine output,
+  // and "no entries for <unit>" points at the real question (did it ever start?).
+  const runCommand = async () => ({ code: 0, stdout: "-- No entries --\n", stderr: "" });
+  const adapter = createAdapter(MAYA, { fetchFn: async () => json(200, {}), runCommand });
+  const tail = await adapter.tailLog(20);
+  assert.ok(
+    tail.includes(`no journal entries for ${MAYA.unit}`),
+    `must name the unit it looked for; got: ${tail}`,
+  );
+});
+
+test("a bad log_path names the file AND still returns the journal", async () => {
+  // A wrong path is a configuration mistake; the engine's actual failure is very
+  // likely still in the journal. Returning only "could not read X" throws away
+  // the one thing the operator opened this error to find.
   const missing = `/nonexistent/llm-loader-taillog-${process.pid}.log`;
   const cfg: EngineConfig = { ...STRATA, logPath: missing };
-  const adapter = createAdapter(cfg, { fetchFn: async () => json(200, {}) });
+  const runCommand = async () => ({ code: 0, stdout: "the real error\n", stderr: "" });
+  const adapter = createAdapter(cfg, { fetchFn: async () => json(200, {}), runCommand });
   const tail = await adapter.tailLog(20);
-  assert.match(tail, /could not read/, "must say it could not read the file");
-  assert.match(tail, new RegExp(missing.replace(/[/\-]/g, "\\$&")), "must name the path it tried");
+  assert.match(tail, /could not read/);
+  assert.match(tail, new RegExp(missing.replace(/[\/\-]/g, "\\$&")), "must name the path it tried");
+  assert.match(tail, /the real error/, "must not stop at the path error");
 });
 
 test("tailLog returns the last N lines of a real file", async () => {

@@ -81,7 +81,12 @@ export function stripJsonComments(src: string): string {
       continue;
     }
     if (inBlock) {
-      if (c === "*" && next === "/") { inBlock = false; i++; }
+      if (c === "*" && next === "/") { inBlock = false; i++; continue; }
+      // Preserve newlines inside a block comment. Without this a multi-line
+      // comment collapses to nothing and every line number after it shifts, which
+      // makes the "line N" in a config error point at the wrong place - and the
+      // duplicate-key check reports lines an operator is told to open the file at.
+      if (c === "\n") out += c;
       continue;
     }
     if (inString) {
@@ -111,6 +116,101 @@ function req(obj: Record<string, unknown>, key: string, where: string): unknown 
 function str(v: unknown, where: string): string {
   if (typeof v !== "string" || v.length === 0) throw new ConfigError(`${where} must be a non-empty string`);
   return v;
+}
+
+/**
+ * Expand a leading ~ to a home directory.
+ *
+ * A config value is not a shell word, and Node's fs does not expand ~ - verified,
+ * not assumed: readFile("~/x.log") is ENOENT on a path literally named "~", which
+ * is what an engine's log looked like when someone wrote what they would have
+ * typed at a prompt. Expanding it is the difference between a reasonable intent
+ * working and a confusing error far from its cause.
+ *
+ * Only a leading ~ or ~/ is touched. A ~ anywhere else is part of a filename and
+ * stays put.
+ */
+export function expandHome(p: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (p !== "~" && !p.startsWith("~/")) return p;
+  const home = env.HOME || env.USERPROFILE;
+  // Without a home to expand to, leave it alone: the caller's error will name the
+  // path it tried, which beats inventing one.
+  if (!home) return p;
+  return p === "~" ? home : home + p.slice(1);
+}
+
+/**
+ * Keys that appear twice inside the same object.
+ *
+ * JSON permits it and JSON.parse silently keeps the last one, so a hand-edited
+ * config can lose a value with no error at all. That happened in this project's
+ * own example: a strata block carried a real log path and, further down, a
+ * TODO-HOST placeholder - the placeholder won, and the working path was gone.
+ * Only the same key within the same object counts; the same key in different
+ * objects in an array is normal and correct.
+ */
+export function duplicateKeys(stripped: string): Array<{ key: string; line: number }> {
+  // key -> line where it was first written, per object scope.
+  const scopes: Array<Map<string, number>> = [];
+  const dupes: Array<{ key: string; line: number }> = [];
+  let line = 1;
+  const advance = (from: number, to: number) => {
+    for (let k = from; k < to; k++) if (stripped[k] === "\n") line++;
+  };
+  let i = 0;
+  while (i < stripped.length) {
+    const c = stripped[i];
+    if (c === "{") {
+      scopes.push(new Map());
+      i++;
+      continue;
+    }
+    if (c === "}") {
+      scopes.pop();
+      i++;
+      continue;
+    }
+    if (c === "\n") {
+      line++;
+      i++;
+      continue;
+    }
+    if (c !== '"') {
+      i++;
+      continue;
+    }
+    // Read the whole string token before deciding whether it is a key.
+    let j = i + 1;
+    let key = "";
+    let escaped = false;
+    while (j < stripped.length) {
+      const d = stripped[j];
+      if (escaped) {
+        key += d;
+        escaped = false;
+      } else if (d === "\\") {
+        escaped = true;
+      } else if (d === '"') {
+        break;
+      } else {
+        key += d;
+      }
+      j++;
+    }
+    let k = j + 1;
+    while (k < stripped.length && /\s/.test(stripped[k])) k++;
+    advance(j, k);
+    if (stripped[k] === ":") {
+      const top = scopes[scopes.length - 1];
+      if (top) {
+        if (top.has(key)) dupes.push({ key, line: top.get(key)! });
+        else top.set(key, line);
+      }
+    }
+    advance(i, j + 1);
+    i = j + 1;
+  }
+  return dupes;
 }
 
 function int(v: unknown, where: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
@@ -209,7 +309,13 @@ function parseEngine(raw: unknown, index: number): EngineConfig {
     },
     loadPath: raw.load_path === null || raw.load_path === undefined ? null : str(raw.load_path, `${where}.load_path`),
     unloadPath: raw.unload_path === null || raw.unload_path === undefined ? null : str(raw.unload_path, `${where}.unload_path`),
-    logPath: raw.log_path === null || raw.log_path === undefined ? null : str(raw.log_path, `${where}.log_path`),
+    // expandHome because a config value is not a shell word: "~/x.log" is a path
+    // literally named "~" to Node's fs, and the only symptom is an engine failure
+    // with "could not read ~/x.log" where the file plainly exists in a terminal.
+    logPath:
+      raw.log_path === null || raw.log_path === undefined
+        ? null
+        : expandHome(str(raw.log_path, `${where}.log_path`)),
   };
 }
 
@@ -344,9 +450,25 @@ export async function loadConfig(path: string): Promise<LoaderConfig> {
   } catch (err) {
     throw new ConfigError(`cannot read ${path}: ${(err as Error).message}`);
   }
+  const stripped = stripJsonComments(text);
+
+  // Before parsing, not after: JSON.parse resolves a repeated key by keeping the
+  // last value and saying nothing, so the earlier one is gone by the time there
+  // is an object to inspect. This project's own example config lost a working
+  // log path that way, to a placeholder written below it.
+  const dupes = duplicateKeys(stripped);
+  if (dupes.length) {
+    const listed = dupes.map((d) => `  line ${d.line}: "${d.key}" is set twice`).join("\n");
+    throw new ConfigError(
+      `${path} has duplicate keys. JSON keeps only the last value and reports no error, ` +
+        `so the earlier one is silently discarded:\n${listed}\n` +
+        `Remove the copy you do not mean.`,
+    );
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(stripJsonComments(text));
+    parsed = JSON.parse(stripped);
   } catch (err) {
     throw new ConfigError(`${path} is not valid JSONC: ${(err as Error).message}`);
   }

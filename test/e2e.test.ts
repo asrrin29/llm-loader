@@ -147,6 +147,10 @@ async function startFixture(
         fetchFn: (u, init) => fetch(u, init),
         apiKey: cfg.name === "strata" ? STRATA_KEY : null,
         probeTimeoutMs: 2_000,
+        // With logPath null the adapter tails the journal, which would exec the
+        // host's journalctl from the test suite. Injected so an engine failure in
+        // e2e reports a log the fixture controls.
+        runCommand: async () => ({ code: 0, stdout: "fake engine log line\n", stderr: "" }),
       }),
     makeSystemctl: (cfg) => (cfg.name === "strata" ? units.strata : units.maya) as unknown as Systemctl,
   });

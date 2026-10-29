@@ -79,6 +79,11 @@ export interface AdapterDeps {
   fetchFn: FetchFn;
   apiKey?: string | null;
   /**
+   * Run a command and return its output. Injectable so tests do not need a
+   * journal; defaults to journalctl via execFile.
+   */
+  runCommand?: (file: string, args: string[], timeoutMs?: number) => Promise<{ code: number; stdout: string; stderr: string }>;
+  /**
    * Budget for a single health probe. Readiness polling calls this repeatedly, so
    * a wedged engine must cost one short timeout per poll, not a long one; tests
    * use a small value to stay fast and non-flaky.
@@ -180,8 +185,20 @@ export function createAdapter(config: EngineConfig, deps: AdapterDeps): EngineAd
     }
   }
 
+  /**
+   * Read the engine's log, for context when it fails.
+   *
+   * Two sources, and the default is the journal. An engine the loader starts via
+   * systemctl almost always has its output in the journal already, and asking for
+   * a path to tail there invites the whole class of failure this used to produce:
+   * a placeholder left in the config, a ~ that Node does not expand, a file the
+   * unit never writes. journalctl -u <unit> needs none of that and is already
+   * filtered to the right process. An explicit log_path is still honoured, because
+   * some engines (Strata) write a fuller log to their own file than the journal
+   * carries.
+   */
   async function tailLog(lines: number): Promise<string> {
-    if (!config.logPath) return "";
+    if (!config.logPath) return await tailJournal(lines);
     try {
       const { readFile } = await import("node:fs/promises");
       const text = await readFile(config.logPath, "utf8");
@@ -199,7 +216,64 @@ export function createAdapter(config: EngineConfig, deps: AdapterDeps): EngineAd
       // usually a placeholder left in the config - the operator otherwise sees an
       // error with no log and no hint that one was supposed to be there.
       debug("tailLog failed", { path: config.logPath, error: (err as Error).message });
-      return `(could not read ${config.logPath}: ${(err as Error).message})`;
+      // Say what failed, then try the journal anyway. A wrong path is a
+      // configuration mistake; the engine's actual failure is still in the
+      // journal, and returning only "could not read X" throws away the one thing
+      // the operator opened this error to find.
+      const journal = await tailJournal(lines);
+      return `(could not read ${config.logPath}: ${(err as Error).message})\n${journal}`;
+    }
+  }
+
+  async function tailJournal(lines: number): Promise<string> {
+    const run =
+      deps.runCommand ??
+      (async (file: string, args: string[], timeoutMs?: number) => {
+        const { execFile } = await import("node:child_process");
+        return new Promise((resolve) => {
+          execFile(file, args, { timeout: timeoutMs, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+            // execFile reports failure through err; the exit code is what matters
+            // here, and a missing journal should be described, not thrown.
+            resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout, stderr });
+          });
+        });
+      });
+    const args = [
+      ...(config.unitScope === "user" ? ["--user"] : []),
+      "-u",
+      config.unit,
+      "-n",
+      String(lines),
+      "--no-pager",
+      "-o",
+      "short-iso",
+    ];
+    try {
+      const res = await run("journalctl", args, 5_000);
+      const out = res.stdout.trim();
+      if (res.code !== 0) {
+        const why = (res.stderr || res.stdout || `exit ${res.code}`).trim().split("\n")[0];
+        return `(journalctl failed for ${config.unit}: ${why})`;
+      }
+      // "-- No entries --" is journalctl's sentinel for "this unit produced nothing",
+      // returned with exit code 0. Echoing it verbatim would put a journal-internal
+      // phrase where an operator expects engine output; naming the unit and the fact
+      // is more useful, and points at the real question (did the unit ever run?).
+      if (out === "" || out === "-- No entries --") {
+        // journalctl exits 0 with "-- No entries --" for two very different
+        // situations: the unit genuinely logged nothing, and the caller is not
+        // permitted to read the journal it did write. The second one is easy to
+        // hit here - the loader runs as an unprivileged user, and the system
+        // journal is group-readable, not world-readable. journalctl says so on
+        // stderr; passing that through is the difference between "this unit was
+        // silent" and "go add the service user to the journal group".
+        const hint = res.stderr.trim().split("\n").filter(Boolean)[0];
+        return `(no journal entries for ${config.unit}${hint ? ` - journalctl says: ${hint}` : ""})`;
+      }
+      return out;
+    } catch (err) {
+      debug("journal tail failed", { unit: config.unit, error: (err as Error).message });
+      return `(could not read journal for ${config.unit}: ${(err as Error).message})`;
     }
   }
 

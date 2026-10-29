@@ -308,6 +308,32 @@ journalctl -u strata -u maya-ds4      # engines, via systemd
 tail -f ~/Strata/strata-iq3_s.log     # engine's own log file
 ```
 
-The loader tails the engine's own log file rather than the journal on a failed
-start, because `setup.sh` only puts its own stdout in the journal - the useful
-lines are in the engine's file.
+On a failed start the loader attaches an engine log to the error it returns. Where
+it reads that log from depends on `log_path`:
+
+- **`log_path: null` (the default for the Maya engines)** - the journal,
+  `journalctl -u <unit> -n 20`. An engine the loader starts with systemctl has
+  its output there already, filtered to the right unit, with no path to mistype.
+- **`log_path: "/abs/path"`** - that file, because some engines (Strata) write a
+  fuller log to their own file than the journal carries. If the file cannot be
+  read, the loader says so *and* still returns the journal, since the engine's
+  actual failure is usually still in it.
+
+A leading `~` is expanded to the service user's home. It is expanded because a
+config value is not a shell word and Node does not expand `~` - `readFile("~/x")`
+looks for a directory literally named `~`. `$HOME` is set for the service because
+`User=` implies `SetLoginEnvironment=` (systemd.exec; default true), so it does
+resolve under systemd - an absolute path is still clearer.
+
+Two failure modes worth recognising in that output:
+
+- `(no journal entries for <unit>)` can mean the unit never logged, *or* that the
+  service user cannot read the journal. The system journal is group-readable, not
+  world-readable, and the loader runs as an unprivileged user. `journalctl` says
+  which it is on stderr and the loader passes that through. If it is permissions:
+  `sudo usermod -aG adm asrrin29`, then restart the service - group membership is
+  fixed at exec, so a running process will not pick it up.
+- A config file with the same key twice is now rejected at startup, naming the
+  line. JSON keeps only the last value and reports nothing, so an earlier one is
+  discarded silently: this project's own example config had `log_path` twice in
+  one engine block, and the working path lost to a placeholder written below it.

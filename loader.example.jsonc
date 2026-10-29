@@ -109,8 +109,11 @@
       // /v1/models, /props and /status all return 401 without a key.
       "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "loaded" },
       "load_path": "/load",                  // POST; also honours /v1/load
-      "unload_path": "/unload",              // POST; 409 while a request runs, ?wait=1 to wait
-      "log_path": "TODO-HOST:/path/to/strata-qwen38-flash-next.log"
+      "unload_path": "/unload"               // POST; 409 while a request runs, ?wait=1 to wait
+      // No log_path here. This key appeared twice in earlier versions of this file
+      // and JSON kept only the last one, silently discarding the real path above
+      // in favour of a placeholder. The loader now rejects duplicate keys rather
+      // than picking one.
     },
     {
       "name": "maya-glm",
@@ -127,7 +130,12 @@
       "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "reachable" },
       "load_path": null,
       "unload_path": null,
-      "log_path": "TODO-HOST:/path/to/maya-glm-5.3-flash.log"
+      // null means: read the journal for this unit (journalctl -u maya-glm.service).
+      // That is the right default for an engine the loader starts with systemctl -
+      // its output is already there, already filtered to the unit, and there is no
+      // path to mistype. Set a path only if the engine writes a log the journal
+      // does not carry; a leading ~ is expanded, but an absolute path is clearer.
+      "log_path": null
     },
     {
       "name": "maya-ds4",
@@ -140,7 +148,7 @@
       "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "reachable" },
       "load_path": null,
       "unload_path": null,
-      "log_path": "TODO-HOST:/path/to/maya-deepseek-v4.1-flash.log"
+      "log_path": null                        // journal, as above
     }
   ],
 

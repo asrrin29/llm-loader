@@ -1,6 +1,9 @@
 // Tests for config loading and validation. Run: node --test test/
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   stripJsonComments,
@@ -8,6 +11,8 @@ import {
   loadConfig,
   resolveConfigPath,
   memoryFloorGaps,
+  expandHome,
+  duplicateKeys,
   ConfigError,
 } from "../src/config.ts";
 
@@ -247,6 +252,131 @@ test("when nothing is found, the error names every path tried", () => {
       return true;
     },
   );
+});
+
+test("expandHome only touches a leading ~", () => {
+  // A config value is not a shell word, and Node's fs does not expand ~ - it
+  // reads a path literally named "~". Someone writing what they would type at a
+  // prompt should get the path they meant, and a ~ inside a filename must stay put.
+  const env = { HOME: "/home/asrrin29" } as NodeJS.ProcessEnv;
+  assert.equal(expandHome("~/maya.log", env), "/home/asrrin29/maya.log");
+  assert.equal(expandHome("~", env), "/home/asrrin29");
+  assert.equal(expandHome("/already/absolute.log", env), "/already/absolute.log");
+  assert.equal(expandHome("./relative.log", env), "./relative.log");
+  assert.equal(expandHome("logs/m~y.log", env), "logs/m~y.log", "~ mid-path is part of the name");
+  assert.equal(expandHome("/x/~/y.log", env), "/x/~/y.log");
+  // No home to expand to: leave it alone so the caller's error names the real path.
+  assert.equal(expandHome("~/maya.log", {} as NodeJS.ProcessEnv), "~/maya.log");
+});
+
+test("a log_path written with ~ resolves to the home directory", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "llm-loader-home-"));
+  try {
+    const cfg = baseConfig();
+    cfg.engines[0].log_path = "~/engine.log";
+    const path = join(dir, "tilde.jsonc");
+    await writeFile(path, JSON.stringify(cfg, null, 2));
+    const parsed = await loadConfig(path);
+    assert.equal(parsed.engines[0].logPath, `${process.env.HOME}/engine.log`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("duplicateKeys finds a key repeated in the same object and reports its line", () => {
+  const src = ['{', '  "a": 1,', '  "b": 2,', '  "a": 3', '}'].join("\n");
+  assert.deepEqual(duplicateKeys(src), [{ key: "a", line: 2 }], "must name the key and where it first appeared");
+});
+
+test("duplicateKeys ignores the same key in different objects", () => {
+  // Normal and correct: every engine in engines[] has a "name". Only a repeat
+  // within one object is a mistake.
+  const src = JSON.stringify({
+    engines: [{ name: "strata", log_path: "/a" }, { name: "maya", log_path: "/b" }],
+  });
+  assert.deepEqual(duplicateKeys(src), []);
+});
+
+test("duplicateKeys is not fooled by key-like text inside string values", () => {
+  const src = [
+    "{",
+    '  "model_id": "contains a colon: and a quoted word",',
+    '  "path": "/tmp/a-b",',
+    '  "model_id": "second one"',
+    "}",
+  ].join("\n");
+  assert.deepEqual(duplicateKeys(src), [{ key: "model_id", line: 2 }]);
+});
+
+test("comments naming a key are not reported as duplicates", () => {
+  // The case that matters, because loader configs are commented heavily: an engine
+  // block with a line like `// "log_path": ... goes here` must not make the real
+  // single log_path look duplicated. loadConfig passes comment-stripped text, and
+  // stripping preserves newlines so the reported line numbers still match the file.
+  const src = [
+    "{",
+    '  "engines": [',
+    "    {",
+    '      "name": "strata",',
+    '      // a note mentioning "log_path" and "name" in prose',
+    '      "log_path": "/real/path.log"',
+    "    }",
+    "  ]",
+    "}",
+  ].join("\n");
+  // Prose that merely mentions a key is not a key: detection requires a following
+  // colon. A comment written in JSON syntax is, which is exactly why loadConfig
+  // checks the comment-stripped text rather than the raw file.
+  assert.deepEqual(duplicateKeys(src), [], "prose naming a key must not be reported");
+  assert.deepEqual(duplicateKeys(stripJsonComments(src)), [], "comment-stripped text must be clean");
+
+  const jsoncComment = [
+    "{",
+    '  "log_path": "/real/path.log",',
+    '  // "log_path": the placeholder form was "TODO-HOST:/path"',
+    "}",
+  ].join("\n");
+  assert.deepEqual(duplicateKeys(jsoncComment), [{ key: "log_path", line: 2 }], "raw text does see a JSON-shaped comment");
+  assert.deepEqual(duplicateKeys(stripJsonComments(jsoncComment)), [], "and stripping removes that false positive");
+});
+
+test("stripping comments preserves line numbers", () => {
+  // duplicateKeys reports line numbers an operator is told to open the file at, so
+  // the stripper must remove comment bodies without collapsing lines.
+  const src = ["// line one", "/* two", "three */", '{ "a": 1, "a": 2 }'].join("\n");
+  const stripped = stripJsonComments(src);
+  assert.equal(stripped.split("\n").length, src.split("\n").length);
+  assert.deepEqual(duplicateKeys(stripped), [{ key: "a", line: 4 }]);
+});
+
+test("loadConfig rejects a config with duplicate keys rather than picking one", async () => {
+  // This happened in this project's own example config: a strata block carried a
+  // real log path and, below it, a TODO-HOST placeholder. JSON.parse keeps the
+  // last value and reports nothing, so the working path vanished silently and the
+  // only symptom was "could not read TODO-HOST:..." during an engine failure.
+  const dir = await mkdtemp(join(tmpdir(), "llm-loader-dup-"));
+  try {
+    const cfg = baseConfig();
+    const path = join(dir, "dup.jsonc");
+    const text = JSON.stringify(cfg, null, 2);
+    const patched = text.replace(
+      '"log_path": null',
+      '"log_path": "/real/path.log",\n      "log_path": "TODO-HOST:/placeholder.log"',
+    );
+    assert.notEqual(patched, text, "the fixture must actually contain a duplicate");
+    await writeFile(path, patched);
+    await assert.rejects(
+      () => loadConfig(path),
+      (err: Error) => {
+        assert.match(err.message, /duplicate keys/i);
+        assert.match(err.message, /log_path/, "must name the duplicated key");
+        assert.match(err.message, /line \d+/, "must point at where it was written");
+        return true;
+      },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("memoryFloorGaps names engines whose memory floor is missing or zero", async () => {
