@@ -153,3 +153,51 @@
 - action: published to GitHub private; verified by cloning from github.com and running the suite there
 - next: user reviews the 39 tracked files in GitHub's UI, then decides whether to flip the repo public (and whether to scrub tbr-llm02 / engine names / business email first)
      M .agent/LOG.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T12: src/adapters.ts createAdapter() factory + resolveApiKey + warnOnAdapterGaps; strata reads loaded:true, maya ready_when=reachable, /unload 409=busy; 15 tests in test/adapters.test.ts
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T13: guest idle eviction + home pinning in src/scheduler.ts (guestIdleEvict, homeEngine); max_wait_s as queue bound with 503 + Retry-After in src/http.ts; start_retries and reclaim_timeout_s parsed in config.ts; covered by scheduler/e2e suites
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T15: RESOLVED by T19/T21 evidence: two separate system units, maya-glm.service and maya-ds4.service, each with its own maya-*.json config - not one reconfigured instance. Referenced in loader.example.jsonc:93,97,111 and test/e2e.test.ts:101
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T22: src/http.ts routes / and any non-/v1, non-loader path to the resident engine; src/proxy.ts handles WebSocket upgrade; loader status page served at / - covered by e2e tests
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T23: src/http.ts dispatches /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models, /health, /loader/{state,events,switch,evict}, bearer + alt-header auth, error mapping - verified in the routing table quoted in README.md
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T24: src/proxy.ts: Host stripped and rewritten, Origin/Referer rewritten to the loader origin, SSE streamed, WS upgrade proxied; 19 origin/referer sites, asserted in e2e tests
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T25: src/status-page.ts (248 lines) served at / showing engines, readiness, what is loaded and timers
+     M .agent/LOG.md
+     M .agent/TODO.md
+
+## 2026-10-29T00:46:38Z
+
+- action: closed T26: src/index.ts: positional config path, --help/--log-level/--log-to-stdout, SIGTERM+SIGINT graceful shutdown, idle timers wired to the scheduler
+     M .agent/LOG.md
+     M .agent/TODO.md

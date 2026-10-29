@@ -11,9 +11,13 @@ evicted, and the whole thing runs as a systemd service on Ubuntu 26.04 that star
 controlled with systemctl.
 
 ## Phase
-phase: 2
-name: design fully ratified; config schema drafted; awaiting host probe for TODO-HOST values
+phase: 3
+name: implemented and unit-tested (99 pass); published to a private GitHub repo; NOT yet deployed to the host
 status: active
+
+Note: the phase:2 line above this was stale for some time - it said "awaiting host probe"
+long after the probe ran and long after src/ was written. If a line in this file contradicts
+the tree, trust the tree and correct the line.
 
 ## Next Best Action
 - user reviews the 39 tracked files in GitHub's UI, then decides whether to flip the repo public (and whether to scrub tbr-llm02 / engine names / business email first)

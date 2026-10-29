@@ -103,8 +103,10 @@ state machine, proxy semantics (streaming, token counts, client-disconnect abort
 transparent retry), the launcher's version matrix, systemd unit and sudoers shape, and
 end-to-end against fake engines.
 
-`test/source.test.ts` is unusual and deliberate: it greps `src/` for constructs Node's
-type stripper handles inconsistently, so they fail in CI instead of at service start.
+`test/source.test.ts` is unusual and deliberate: it asserts source-level invariants over
+`src/` — no TypeScript parameter properties, and similar constructs that Node's
+strip-only mode rejects but `tsc` accepts. Those violations are invisible until runtime,
+so the test makes them fail in CI instead of at service start.
 
 ## Deployment
 
@@ -112,14 +114,26 @@ type stripper handles inconsistently, so they fail in CI instead of at service s
 `/opt/llm-loader`, an `EnvironmentFile` with the engine keys (mode `600`), a foreground
 debug run, then the unit and a smoke test. `deploy/systemd/llm-loader.service` is
 verified with `systemd-analyze verify`; `deploy/sudoers.d/llm-loader` is verb-and-unit
-specific — no `NOPASSWD: ALL`, no wildcards — and is checked by a test.
+specific — no `NOPASSWD: ALL` — and `test/systemd.test.ts` pins the exact argv the
+sudoers pattern has to match (including `--no-pager`), so a change to the loader's
+systemctl calls fails a test rather than silently falling outside the grant.
 
 ## Status
 
-Running in production on one AMD ROCm host with two engines. The design history, the
-decisions behind it, and the failures that shaped them are in [`PLAN.md`](PLAN.md) and
-[`docs/`](docs/). Version `0.1.0`: the routing, lifecycle and auth behaviour are stable;
-the adapter set is not general.
+`0.1.0` — implemented and covered by 99 tests, **not yet deployed**. It is designed
+against one real AMD ROCm host running two engines, and every host fact in it came from
+probing that machine rather than from assumption. What has not happened yet is the first
+deployment, so the behaviour that only shows up under real GPU memory pressure — cold
+loads measured in minutes, the swap under load, reclaim timing — is unverified in anger.
+Treat the routing, lifecycle and auth behaviour as settled and the performance envelope
+as unmeasured.
+
+The adapter set is exactly `strata` and `maya`; it is not general.
+
+The design history, the decisions behind it, and the failures that shaped them are in
+[`PLAN.md`](PLAN.md) and [`docs/`](docs/). The session log in [`.agent/`](.agent/) is
+committed too, wrong guesses included — it is the record of how those decisions were
+reached, kept because it survives a rebuilt workspace.
 
 ## License
 
