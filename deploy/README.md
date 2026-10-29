@@ -50,6 +50,7 @@ node -e 'console.log(process.features.typescript)'   # "default" = .ts works unf
 and fails with a named version rather than a cryptic extension error; on 22.22.1 it
 takes the plain path and adds nothing.
 
+```sh
 # The loader only works if the unit names in loader.jsonc match units that exist.
 systemctl list-unit-files 'strata.service' 'maya-glm.service' 'maya-ds4.service'
 systemctl show maya-ds4.service -p LoadState,UnitFileState,MainPID
@@ -67,8 +68,37 @@ that probe actually reports. Do not ship the placeholders.
 ```sh
 sudo mkdir -p /opt/llm-loader /etc/llm-loader
 sudo rsync -a --delete --exclude '.agent' --exclude 'node_modules' ./ /opt/llm-loader/
+ls -l /opt/llm-loader/bin/llm-loader    # MUST be -rwxr-xr-x - see below
 node --version          # >= 22.6 to run at all; 22.18+ recommended so no flag is needed
 ```
+
+Check that exec bit before anything else. If it is missing, bash, `sudo` and systemd all
+fail with the same unhelpful `Permission denied`, and it looks like a Node or sandboxing
+problem when it is a file mode:
+
+```
+-bash: /opt/llm-loader/bin/llm-loader: Permission denied
+sudo: cannot execute '/opt/llm-loader/bin/llm-loader': Permission denied (os error 13)
+llm-loader.service: Command /opt/llm-loader/bin/llm-loader is not executable: Permission denied
+```
+
+The repository tracks the file as mode `100755`, and `test/launcher.test.ts` execs the shim
+directly (`spawnSync`), so a missing bit in the repo fails the suite. That is why this failure
+can only come from a transfer that did not preserve modes. `rsync -a` preserves it; a plain
+copy, an sftp/editor upload, or a tar extract without `-p` does not. Fix it in place:
+`sudo chmod 755 /opt/llm-loader/bin/llm-loader`.
+
+To tell a missing exec bit from a `noexec` mount, run the shim through the interpreter, which
+succeeds either way:
+
+```sh
+sh /opt/llm-loader/bin/llm-loader /etc/llm-loader/loader.jsonc --log-level debug
+findmnt -T /opt -o TARGET,FSTYPE,OPTIONS
+```
+
+If `sh ...` works but direct execution does not, the bit is missing. If neither works and
+`findmnt` shows `noexec`, `/opt` is mounted that way - move the tree to `/usr/local/lib/llm-loader`
+and update `WorkingDirectory`/`ExecStart`.
 
 No `npm install` and no build step: zero runtime dependencies. `bin/llm-loader` is a
 small POSIX sh launcher that detects the installed Node and adds
@@ -84,8 +114,29 @@ Engine API keys are read from the environment, never stored in the config file.
 ```sh
 sudo install -m 600 /dev/null /etc/llm-loader/env
 sudoedit /etc/llm-loader/env        # LOADER_STRATA_API_KEY=...  LOADER_MAYA_API_KEY=...
-sudo install -m 640 loader.example.jsonc /etc/llm-loader/loader.jsonc
+sudo install -m 640 -g asrrin29 loader.example.jsonc /etc/llm-loader/loader.jsonc
 sudoedit /etc/llm-loader/loader.jsonc
+```
+
+The `-g` is not cosmetic. The service runs as `User=asrrin29`, and a root-owned `640` file
+is unreadable to it - the loader then dies at startup with `cannot read /etc/llm-loader/loader.jsonc`
+and the unit looks broken in a way that has nothing to do with the config's contents. The
+config holds no secrets (keys come from the environment), so group-readability costs nothing.
+`/etc/llm-loader/env` is the one file that stays root-only `600`: it is read by systemd,
+which runs as root, and never by the loader process.
+
+If you already installed it without `-g`, repair it in place rather than re-running `install`
+from the example - that would overwrite your edits:
+
+```sh
+sudo chgrp asrrin29 /etc/llm-loader/loader.jsonc
+```
+
+Then confirm no placeholders survived the edit. They parse as ordinary strings, so the loader
+starts happily with a fake log path and a wrong port and fails later, far from the cause:
+
+```sh
+grep -n 'TODO-HOST' /etc/llm-loader/loader.jsonc   # must print nothing
 ```
 
 Before starting anything, confirm the config parses and the units are the real ones:
