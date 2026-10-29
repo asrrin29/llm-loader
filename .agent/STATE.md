@@ -54,6 +54,15 @@ Test counts are deliberately not written here: they went stale the day they were
   closed-source default because this is shareable tooling. README will note the engines are third-party
   MIT projects. `gh` is absent here; ~/.git-credentials has a github.com entry, so HTTPS push works but
   repo creation needs the API or the user.
+- 2026-10-29 - **Host stays GitHub, but the repo is PRIVATE for now** (asrrin29/llm-loader). Verified
+  private via GitHub's public-repo list, not inferred. Do NOT flip it public without asking: it holds
+  host-specific identifiers that are fine privately and are a different decision in public -
+  `tbr-llm02` (~26), `asrrin29` (~25, mostly in deploy/unit files where the name IS the config),
+  `/mnt/ollama_storage` (14), hardware model strings, and `Prime Time IT` in LICENSE (which is the
+  copyright holder, so it is intentional). No secrets anywhere in history including deleted content -
+  the live Strata api_key was redacted before the probe file was ever committed, and the probe output
+  itself is gitignored (`*probe*.txt`). Scrubbing for public would mean genericising the unit files,
+  which is a real edit with real consequences, not a find-and-replace.
 - 2026-10-28 - **Loader binds 8123; engines move to reserved loopback ports** (Strata 8124,
   Maya-deepseek 8125, Maya-glm 8126) - chosen by the user so client base URLs never change. Both
   engines take a `--port` flag. Consequence accepted: engines' own dashboard/API addresses change.
