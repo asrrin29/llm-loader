@@ -20,7 +20,7 @@ long after the probe ran and long after src/ was written. If a line in this file
 the tree, trust the tree and correct the line.
 
 ## Next Best Action
-- user redeploys and tests an engine switch: expect debug line 'systemctl --no-pager start maya-glm.service' and the engine to start
+- user redeploys and switches engines: expect 'stopping engine ... reason=swap to <model>' BEFORE 'starting engine', and /loader/state to show resident flip
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to

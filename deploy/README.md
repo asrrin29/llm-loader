@@ -167,6 +167,48 @@ Port handover: clients keep using **8123**. Strata must move to 8124 in
 `strata-iq3_s.json` before the loader binds 8123, or the first start fails with
 `EADDRINUSE`.
 
+### Memory floors
+
+`policy.required_mem_mb` is the MemAvailable an engine must have before the loader
+will start it. It is the setting that decides whether a swap between engines
+succeeds, and it is the one most likely to be incomplete after a copy of the
+example config, because an engine that is **missing** from the map is treated as
+needing 0 MB - the loader then starts it against memory the outgoing engine has
+not released yet, and the failure appears as the new engine dying during startup
+rather than as a loader error.
+
+Check the live config:
+
+```sh
+python3 tools/set-memory-floors.py /etc/llm-loader/loader.jsonc --dry-run
+```
+
+It lists what is set, adds nothing without `--dry-run`, and inserts only engines
+that are missing - it does not rewrite the block, so the comments explaining where
+the numbers came from survive. The loader also warns at startup naming any engine
+with no floor, so this is visible in the journal without running anything.
+
+To replace the defaults with measured values, load one engine alone and read what
+it actually costs:
+
+```sh
+grep MemAvailable /proc/meminfo        # before loading
+# ... load the model, then:
+grep MemAvailable /proc/meminfo        # after
+python3 tools/set-memory-floors.py /etc/llm-loader/loader.jsonc --set maya-glm=<MemTotal-minus-that>
+```
+
+A floor above MemTotal can never be satisfied, so every **swap** to that engine is
+refused after `reclaim_timeout_s`. Erring high is the safer mistake: a 503 that
+names memory beats an OOM-kill.
+
+One asymmetry to know when reading a failure: the floor is checked while stopping
+the outgoing engine, because that is the moment memory is being freed. With
+nothing resident there is nothing to reclaim, so no floor check happens and an
+over-high floor shows up as `not ready after <ready_timeout_s>` instead of a
+clean refusal. Same misconfiguration, two different errors - the swap case is the
+one that names memory.
+
 ## 3. Sudoers grant
 
 The loader runs unprivileged as `asrrin29` and raises itself per call with

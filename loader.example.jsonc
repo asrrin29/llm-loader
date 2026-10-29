@@ -41,20 +41,38 @@
       "maya-ds4": 1800
     },
 
-    // MemAvailable must clear an engine's requirement before it starts. Measured on
-    // tbr-llm02: MemTotal 64.5 GB, MemAvailable only ~7.7 GB while Strata is resident - so a
-    // swap must fully stop the old engine and poll for reclaim, never sleep a fixed interval.
-    // These are starting estimates to be tightened from real usage, not measurements.
+    // MemAvailable must clear this many MB before an engine is started. Measured on
+    // tbr-llm02 (tools/llm-loader-host-probe.txt, 2026-10-28):
+    //     MemTotal:      64508564 kB  = 62996 MB
+    //     MemAvailable:   7687016 kB  =  7506 MB   <- with strata resident
+    // The 55 GB gap between those is an UPPER BOUND on what one engine holds - it includes
+    // everything else running on the box. It is still the number that matters: it says a
+    // swap on this hardware is a full teardown, not a squeeze. A swap must fully stop the
+    // old engine and poll for reclaim; a fixed sleep is not enough.
     //
     // Every engine needs an entry. An engine with no entry is treated as needing 0 MB,
     // which skips the reclaim wait entirely and starts it against memory its predecessor
     // has not released yet - and that failure surfaces as the NEW engine dying during
     // startup, not as a loader error. 0 is only correct for an engine that holds no host
-    // RAM. The loader warns at startup about engines with no floor.
+    // RAM. The loader warns at startup naming engines with no floor.
+    //
+    // Why one value for all three: they are the same class of engine on the same box, and
+    // inventing per-engine numbers without measuring each one is false precision. This is
+    // MemTotal minus ~13 GB of headroom, and it is comfortably below what a clean stop
+    // should restore (~61 GB), so it will not spuriously refuse a swap. Erring high is the
+    // intended bias: a 503 that names memory is better than an OOM-kill.
+    //
+    // Two bounds worth knowing: a floor above MemTotal can never be met, so every swap to
+    // that engine is refused after reclaim_timeout_s. To tighten these per engine, load it
+    // alone and read its actual high-water mark:
+    //     grep MemAvailable /proc/meminfo                      # before
+    //     # load the model, then:
+    //     grep MemAvailable /proc/meminfo                      # after
+    // The difference is what that engine costs; set its floor to MemTotal minus that.
     "required_mem_mb": {
-      "strata": 40000,
-      "maya-glm": 40000,
-      "maya-ds4": 45000
+      "strata": 50000,
+      "maya-glm": 50000,
+      "maya-ds4": 50000
     },
     // After stopping an engine, poll MemAvailable until it clears the next engine's
     // requirement; give up after this long rather than starting a doomed load.

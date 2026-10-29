@@ -299,7 +299,18 @@ export async function handleRequest(
     }
 
     if (path === "/loader/state") {
-      json(res, 200, deps.scheduler.status());
+      // The scheduler's own view, plus the live MemAvailable it would compare
+      // against. Each engine carries the floor it needs; this is the number it is
+      // measured against. Reading memory cannot make the status endpoint fail:
+      // a status page that 500s because /proc/meminfo was unreadable is worse
+      // than one missing a number.
+      let availableMb: number | null = null;
+      try {
+        availableMb = (await deps.mem?.availableMb()) ?? null;
+      } catch (err) {
+        debug("state: memory probe failed", { error: (err as Error).message });
+      }
+      json(res, 200, { ...deps.scheduler.status(), memory: { availableMb } });
       return;
     }
 

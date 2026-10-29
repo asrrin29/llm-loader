@@ -213,3 +213,9 @@
 - action: src/systemd.ts args() never inserted the verb into argv; every systemctl call was malformed. Fixed, plus argv is now logged and carried in SystemdError, plus a cross-file guard tying loader.example.jsonc to deploy/sudoers.d/llm-loader. 100/100 pass, pushed e543b99
 - next: user redeploys and tests an engine switch: expect debug line 'systemctl --no-pager start maya-glm.service' and the engine to start
      M .agent/LOG.md
+
+## 2026-10-29T19:02:05Z
+
+- action: Startup adoption reported an already-loaded engine but never set scheduler.resident, so acquire() skipped stopEngine - and with it the memory floor. Fixed via Scheduler.adoptResident() called before listen(). Also: maya-glm missing from required_mem_mb, tailLog swallowed unreadable logs, tailLog off-by-one. 107/107 pass, pushed 2115c1d
+- next: user redeploys and switches engines: expect 'stopping engine ... reason=swap to <model>' BEFORE 'starting engine', and /loader/state to show resident flip
+     M .agent/LOG.md

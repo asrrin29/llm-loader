@@ -522,6 +522,11 @@ export class Scheduler {
         adapter: h.config.adapter,
         unit: h.config.unit,
         baseUrl: h.config.baseUrl,
+        // The floor this engine needs before it will be started, and the current
+        // MemAvailable. A swap that refuses for memory is far easier to reason
+        // about when the two numbers it compared are on the same page as the
+        // refusal - and 0 here means the wait is switched off for this engine.
+        memoryFloorMb: this.config.policy.requiredMemMb[h.config.name] ?? 0,
         state: h.state,
         inFlight: this.count(h.config.name),
         idleSeconds: h.readyAtMs ? Math.round((this.now() - h.lastUsedMs) / 1000) : null,

@@ -648,3 +648,29 @@ test("a swap after adoption still enforces the memory floor", async () => {
     await f.close();
   }
 });
+
+test("/loader/state reports each engine's memory floor and the live MemAvailable", async () => {
+  // The memory floor is the number that decides whether a swap proceeds. When it
+  // refuses, the two values it compared have to be readable next to the refusal -
+  // otherwise "it would not swap" is unanswerable without re-reading the config.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const state = JSON.parse((await f.request("/loader/state")).body);
+    assert.equal(state.resident, "strata");
+    // Matches the fixture's requiredMemMb, not something invented here.
+    for (const name of ["strata", "maya"]) {
+      const engine = state.engines.find((e: { name: string }) => e.name === name);
+      assert.ok(engine, `${name} should be listed`);
+      assert.equal(engine.memoryFloorMb, 1_000, `${name} must report its configured floor`);
+    }
+    // The fixture controls this number; the endpoint must report it, not a guess.
+    assert.equal(state.memory.availableMb, 60_000);
+
+    // And it must move with the fixture rather than being cached.
+    f.mem.current = 12_345;
+    const again = JSON.parse((await f.request("/loader/state")).body);
+    assert.equal(again.memory.availableMb, 12_345, "memory must be read per request, not cached");
+  } finally {
+    await f.close();
+  }
+});
