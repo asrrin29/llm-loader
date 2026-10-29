@@ -147,3 +147,9 @@
 - action: git repo initialised on main; 48a08e2 tree + 6cb0862 LICENSE/README; 99 tests green from a fresh clone; remote decided as GitHub (open source) per the git-hosting rule, not pushed yet
 - next: get explicit OK on host/account identifiers in 14 tracked files, then create asrrin29/llm-loader and push main
      M .agent/LOG.md
+
+## 2026-10-29T00:27:12Z
+
+- action: published to GitHub private; verified by cloning from github.com and running the suite there
+- next: user reviews the 39 tracked files in GitHub's UI, then decides whether to flip the repo public (and whether to scrub tbr-llm02 / engine names / business email first)
+     M .agent/LOG.md

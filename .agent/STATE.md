@@ -16,7 +16,7 @@ name: design fully ratified; config schema drafted; awaiting host probe for TODO
 status: active
 
 ## Next Best Action
-- get explicit OK on host/account identifiers in 14 tracked files, then create asrrin29/llm-loader and push main
+- user reviews the 39 tracked files in GitHub's UI, then decides whether to flip the repo public (and whether to scrub tbr-llm02 / engine names / business email first)
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to
