@@ -20,15 +20,18 @@ printf 'running as: %s (uid %s)\n' "$(id -un)" "$(id -u)"
 printf 'systemd running: '; (systemctl is-system-running 2>&1 | head -1) || true
 
 sec "node"
-# The loader's entrypoint is TypeScript, so Node's version decides whether
-# --experimental-strip-types is needed at all. Its absence from this probe is how
-# an assumed version reached the systemd unit and produced
-# ERR_UNKNOWN_FILE_EXTENSION on the host.
+# The loader's entrypoint is TypeScript, so whether .ts loads here is the single most
+# important fact about this host. Its absence from this probe is how an assumed version
+# reached the systemd unit and produced ERR_UNKNOWN_FILE_EXTENSION on the host.
 #
-# One `node -v` is NOT enough. A shell resolves `node` from PATH (nvm, asdf, apt,
-# ~/.local/bin), while systemd uses a short restricted PATH. The binary your
-# terminal finds and the one a service runs can be different builds - which is
-# exactly how "node -v says 22.22" coexisted with a unit failing to load .ts.
+# Do not reason from `node -v`. Whether type stripping is ON BY DEFAULT is a property of
+# the build, not the version: tbr-llm02's /usr/bin/node reports v22.22.1 and rejects a
+# bare .ts file, while a v22.23.3 accepts one unflagged. The probe below is therefore the
+# only trustworthy signal, and it is run against every binary, not just the shell's.
+#
+# Also note a shell resolves `node` from PATH (nvm, asdf, apt, ~/.local/bin) while
+# systemd uses a short restricted PATH, so the binary your terminal finds and the one a
+# service runs can be different builds entirely.
 ts_support() {  # $1 = node binary; report how it can run a .ts file
   # MUST end in .ts: Node picks the loader from the extension, so a name like
   # .probe-ts-check.12345 is read as extension ".12345" and always fails, which
@@ -37,7 +40,7 @@ ts_support() {  # $1 = node binary; report how it can run a .ts file
   printf 'const n: number = 1\n' > "$f"
   if "$1" "$f" >/dev/null 2>&1; then echo "yes (no flag)"
   elif "$1" --experimental-strip-types "$f" >/dev/null 2>&1; then echo "only with --experimental-strip-types"
-  else echo "NO - too old to load .ts at all"; fi
+  else echo "NO - cannot load .ts at all"; fi
   rm -f "$f"
 }
 
@@ -49,7 +52,7 @@ for p in $(type -aP node 2>/dev/null) /usr/bin/node /usr/local/bin/node; do
   printf 'node: %-34s %s\n' "$p" "$([ -n "${p:-}" ] && "$p" -p 'process.versions.node' 2>/dev/null || echo '(not runnable)')"
   printf '  can run .ts: %s\n' "$(ts_support "$p")"
 done
-[ -n "$seen" ] || echo "node: ABSENT - install Node 22.18+ before deploying"
+[ -n "$seen" ] || echo "node: ABSENT - install Node 22.6+ before deploying"
 
 printf '\nservice PATH systemd will use: %s\n' \
   "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

@@ -67,12 +67,15 @@ not editing a config line. If you want a generic OpenAI-upstream proxy, this is 
 
 ## Requirements
 
-Node **22.6 or newer**. Type stripping arrived in stages — opt-in via
-`--experimental-strip-types` on 22.6–22.17 and 23.0–23.5, on by default from 22.18 and
-23.6. `bin/llm-loader` detects the installed version, adds the flag only where that
-version needs it, and on anything older exits with a journal line naming the version it
-found rather than a cryptic `ERR_UNKNOWN_FILE_EXTENSION`. It also logs which interpreter
-it picked, which is the first question whenever a `.ts` entrypoint misbehaves.
+Node **22.6 or newer**, and that is a floor rather than the real requirement. What
+matters is whether the interpreter can load a `.ts` file, and a version number does not
+tell you: type stripping arrived in 22.6 behind `--experimental-strip-types` and was later
+enabled by default, but which builds have it on depends on how they were configured, and two
+binaries reporting the same version can disagree. `bin/llm-loader` therefore *probes* the
+interpreter it is about to use, adds the flag only if that interpreter needs it, and on an
+interpreter that cannot load `.ts` at all exits with a line naming it rather than a cryptic
+`ERR_UNKNOWN_FILE_EXTENSION`. It also logs which interpreter it picked and what it decided,
+which is the first question whenever a `.ts` entrypoint misbehaves.
 
 ## Quickstart
 

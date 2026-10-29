@@ -29,26 +29,34 @@ own JSON. Do not install the drafts in this directory over them.
 ```sh
 bash tools/probe-host.sh > /tmp/host-probe.txt   # node, ports, units, MemAvailable, engine configs
 
-# Node support for .ts files is the single most important line in that output.
+# Whether .ts loads is the single most important fact about this host, and the probe
+# above already answers it for every node binary it can find.
 node -v
 ```
 
-The loader's entrypoint is TypeScript, and Node supports running `.ts` in three
-stages: not at all before 22.6, only with `--experimental-strip-types` on 22.6-22.17
-and 23.0-23.5, and by default from 22.18.
+The loader's entrypoint is TypeScript, so the fact that matters about a host is whether
+its Node can load a `.ts` file, and with what flag. **A version number does not answer
+that.** Type stripping arrived in 22.6 behind `--experimental-strip-types` and was later
+enabled by default, but *which* builds have it on depends on how the build was configured:
+two binaries reporting the same version can disagree.
 
-**tbr-llm02 is in the third stage**: one binary, `/usr/bin/node` at v22.22.1, which
-loads `.ts` unflagged. An earlier `TypeError ERR_UNKNOWN_FILE_EXTENSION` from the unit
-cannot have come from this binary, so treat it as belonging to an older interpreter
-that has since been replaced - if it ever recurs, check what the service actually ran:
+This host is the proof. `/usr/bin/node` at **v22.22.1 refuses a bare `.ts` file**, while a
+v22.23.3 elsewhere in the same project line accepts one unflagged. A launcher that inferred
+the flag from the version got this wrong, the unit died with `ERR_UNKNOWN_FILE_EXTENSION`,
+and the test suite stayed green because it ran on an interpreter that happened to support
+it. Ask the interpreter instead:
 
 ```sh
-node -e 'console.log(process.features.typescript)'   # "default" = .ts works unflagged
+printf 'const n: number = 1\n' > /tmp/p.ts
+node /tmp/p.ts >/dev/null 2>&1 && echo "loads .ts unflagged"
+node --experimental-strip-types /tmp/p.ts >/dev/null 2>&1 && echo "needs the flag"
+node -e 'console.log(process.features.typescript)'   # informational only, not decisive
 ```
 
-`bin/llm-loader` exists so the unit is correct for whichever interpreter is present
-and fails with a named version rather than a cryptic extension error; on 22.22.1 it
-takes the plain path and adds nothing.
+`bin/llm-loader` does exactly this at start-up, for the interpreter it is about to use, and
+logs `interpreter <path> (<version>), mode=<none|flag|unsupported>` before exec'ing. An
+interpreter that cannot load `.ts` at all exits with a journal line naming it rather than a
+cryptic extension error.
 
 ```sh
 # The loader only works if the unit names in loader.jsonc match units that exist.
@@ -69,7 +77,7 @@ that probe actually reports. Do not ship the placeholders.
 sudo mkdir -p /opt/llm-loader /etc/llm-loader
 sudo rsync -a --delete --exclude '.agent' --exclude 'node_modules' ./ /opt/llm-loader/
 ls -l /opt/llm-loader/bin/llm-loader    # MUST be -rwxr-xr-x - see below
-node --version          # >= 22.6 to run at all; 22.18+ recommended so no flag is needed
+node --version          # >= 22.6 to run at all; probe-host.sh gives the real answer
 ```
 
 Check that exec bit before anything else. If it is missing, bash, `sudo` and systemd all
@@ -101,11 +109,10 @@ If `sh ...` works but direct execution does not, the bit is missing. If neither 
 and update `WorkingDirectory`/`ExecStart`.
 
 No `npm install` and no build step: zero runtime dependencies. `bin/llm-loader` is a
-small POSIX sh launcher that detects the installed Node and adds
-`--experimental-strip-types` only when that version requires it. It exists so the
-systemd unit cannot be wrong about the host's Node - and so an unsupported version
-fails in the journal with a message naming the version, rather than as
-`ERR_UNKNOWN_FILE_EXTENSION`.
+small POSIX sh launcher that probes the interpreter it is about to use and adds
+`--experimental-strip-types` only if that interpreter needs it. It exists so the systemd
+unit cannot be wrong about the host's Node - and so an interpreter that cannot load `.ts`
+fails in the journal with a message naming it, rather than as `ERR_UNKNOWN_FILE_EXTENSION`.
 
 ## 2. Secrets and config
 
