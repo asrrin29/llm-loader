@@ -124,6 +124,25 @@ function port(v: unknown, where: string): number {
   return int(v, where, 1, 65535);
 }
 
+/**
+ * Engines with no memory floor configured. Not a ConfigError: 0 is a legitimate
+ * choice for an engine that holds no host RAM (a GPU-only or remote engine), and
+ * refusing to start over it would break working setups.
+ *
+ * But it is worth saying out loud, because `required_mem_mb` is what makes the
+ * loader wait for MemAvailable after stopping one engine before starting the
+ * next. With no entry, that wait is skipped and the next engine starts against
+ * memory its predecessor has not released yet - which on this hardware presents
+ * as the new engine dying during startup, not as a loader error. An entry for
+ * every engine is the default the shipped example intends; a name missing from
+ * the map is more often a copy-paste omission than a decision.
+ */
+export function memoryFloorGaps(config: LoaderConfig): string[] {
+  return config.engines
+    .filter((e) => !(config.policy.requiredMemMb[e.name] > 0))
+    .map((e) => e.name);
+}
+
 /** Parse a numeric map keyed by engine name; unknown keys are an error, not a warning. */
 function engineNumberMap(
   raw: unknown,

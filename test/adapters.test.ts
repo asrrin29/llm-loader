@@ -1,6 +1,8 @@
 // Tests for the engine adapters, driven by a fake fetch: no network, no engines.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { createAdapter, resolveApiKey, type FetchFn } from "../src/adapters.ts";
 import type { EngineConfig } from "../src/config.ts";
@@ -182,4 +184,38 @@ test("probe hits the configured state_url, not a hardcoded path", async () => {
   const { fetchFn, calls } = fakeFetch(() => json(200, { ok: true }));
   await createAdapter(custom, { fetchFn, apiKey: null }).probe();
   assert.match(calls[0].url, /\/status$/);
+});
+
+test("tailLog is empty when no log path is configured", async () => {
+  const { fetchFn } = fakeFetch(() => json(200, {}));
+  const adapter = createAdapter(STRATA, { fetchFn });
+  assert.equal(await adapter.tailLog(20), "");
+});
+
+test("tailLog says why a configured log could not be read", async () => {
+  // This is the case on the host: log_path is still a "TODO-HOST:/path/..."
+  // placeholder for the Maya engines. Returning "" silently meant an engine that
+  // died during startup produced an error with no log and no hint that a log was
+  // configured. The scheduler appends whatever this returns under a "--- engine
+  // log ---" heading, so the reason has to be in the string.
+  const missing = `/nonexistent/llm-loader-taillog-${process.pid}.log`;
+  const cfg: EngineConfig = { ...STRATA, logPath: missing };
+  const adapter = createAdapter(cfg, { fetchFn: async () => json(200, {}) });
+  const tail = await adapter.tailLog(20);
+  assert.match(tail, /could not read/, "must say it could not read the file");
+  assert.match(tail, new RegExp(missing.replace(/[/\-]/g, "\\$&")), "must name the path it tried");
+});
+
+test("tailLog returns the last N lines of a real file", async () => {
+  const { writeFile, rm } = await import("node:fs/promises");
+  const path = join(tmpdir(), `llm-loader-taillog-${process.pid}.log`);
+  try {
+    await writeFile(path, "line1\nline2\nline3\nline4\n");
+    const cfg: EngineConfig = { ...STRATA, logPath: path };
+    const adapter = createAdapter(cfg, { fetchFn: async () => json(200, {}) });
+    const tail = await adapter.tailLog(2);
+    assert.equal(tail.split("\n").filter(Boolean).join("|"), "line3|line4");
+  } finally {
+    await rm(path, { force: true });
+  }
 });

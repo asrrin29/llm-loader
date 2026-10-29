@@ -185,11 +185,21 @@ export function createAdapter(config: EngineConfig, deps: AdapterDeps): EngineAd
     try {
       const { readFile } = await import("node:fs/promises");
       const text = await readFile(config.logPath, "utf8");
-      return text.split("\n").slice(-lines).join("\n");
+      // Drop the trailing empty element a final newline produces. Without this,
+      // tailLog(20) on a normal log file returns 19 lines - the newline is the
+      // common case, not an edge case, and the whole point of the count is that
+      // it is the number of log lines you get.
+      const all = text.split("\n");
+      while (all.length && all[all.length - 1] === "") all.pop();
+      return all.slice(-lines).join("\n");
     } catch (err) {
       // Engine logs are a diagnostic nicety; never let them break error handling.
+      // But do not swallow this silently. An engine that dies during startup is
+      // the one moment its log matters, and a configured-but-unreadable path is
+      // usually a placeholder left in the config - the operator otherwise sees an
+      // error with no log and no hint that one was supposed to be there.
       debug("tailLog failed", { path: config.logPath, error: (err as Error).message });
-      return "";
+      return `(could not read ${config.logPath}: ${(err as Error).message})`;
     }
   }
 

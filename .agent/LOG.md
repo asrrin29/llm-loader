@@ -207,3 +207,9 @@
 - action: launcher no longer trusts version strings; probes the interpreter for .ts support. Fixed a probe-dir leak caught by the new cleanup test. 92/92 pass, pushed e823551
 - next: user must re-sync /opt/llm-loader and restart llm-loader; expect 'mode=flag' in the journal on tbr-llm02
      M .agent/LOG.md
+
+## 2026-10-29T18:35:36Z
+
+- action: src/systemd.ts args() never inserted the verb into argv; every systemctl call was malformed. Fixed, plus argv is now logged and carried in SystemdError, plus a cross-file guard tying loader.example.jsonc to deploy/sudoers.d/llm-loader. 100/100 pass, pushed e543b99
+- next: user redeploys and tests an engine switch: expect debug line 'systemctl --no-pager start maya-glm.service' and the engine to start
+     M .agent/LOG.md

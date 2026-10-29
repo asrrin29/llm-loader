@@ -7,6 +7,7 @@ import {
   validateConfig,
   loadConfig,
   resolveConfigPath,
+  memoryFloorGaps,
   ConfigError,
 } from "../src/config.ts";
 
@@ -246,4 +247,23 @@ test("when nothing is found, the error names every path tried", () => {
       return true;
     },
   );
+});
+
+test("memoryFloorGaps names engines whose memory floor is missing or zero", async () => {
+  // The shipped example is the case that matters: every engine in it should have
+  // a floor, and an omission is normally a copy-paste miss rather than a
+  // decision. With no floor, stopEngine skips the wait for MemAvailable and the
+  // next engine starts against memory its predecessor has not released.
+  const config = await loadConfig(new URL("../loader.example.jsonc", import.meta.url).pathname);
+  const covered = config.engines.filter((e) => (config.policy.requiredMemMb[e.name] ?? 0) > 0);
+  const gaps = memoryFloorGaps(config);
+  assert.ok(covered.length > 0, "the example config should set at least one floor");
+  for (const e of config.engines) {
+    const floor = config.policy.requiredMemMb[e.name] ?? 0;
+    assert.equal(
+      gaps.includes(e.name),
+      floor <= 0,
+      `${e.name} has floor ${floor}; gap membership should be ${floor <= 0}`,
+    );
+  }
 });

@@ -45,8 +45,15 @@
     // tbr-llm02: MemTotal 64.5 GB, MemAvailable only ~7.7 GB while Strata is resident - so a
     // swap must fully stop the old engine and poll for reclaim, never sleep a fixed interval.
     // These are starting estimates to be tightened from real usage, not measurements.
+    //
+    // Every engine needs an entry. An engine with no entry is treated as needing 0 MB,
+    // which skips the reclaim wait entirely and starts it against memory its predecessor
+    // has not released yet - and that failure surfaces as the NEW engine dying during
+    // startup, not as a loader error. 0 is only correct for an engine that holds no host
+    // RAM. The loader warns at startup about engines with no floor.
     "required_mem_mb": {
       "strata": 40000,
+      "maya-glm": 40000,
       "maya-ds4": 45000
     },
     // After stopping an engine, poll MemAvailable until it clears the next engine's

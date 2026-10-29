@@ -407,6 +407,65 @@ export class Scheduler {
     });
   }
 
+  /**
+   * Take ownership of an engine that is already serving when the loader starts.
+   *
+   * On this box strata.service is enabled at boot, so the loader routinely comes
+   * up to an engine that is already loaded. Merely *reporting* that is not
+   * enough: `resident` is what acquire consults before starting anything else, so
+   * an adopted engine that is not recorded as resident gets left running while a
+   * second engine starts beside it. Two consequences, both observed on the host:
+   * the outgoing engine is never stopped, and the memory floor is never checked -
+   * that check lives inside stopEngine, which is skipped when `current` is null.
+   * The new engine then fails to allocate and exits, reported as "unit exited
+   * before becoming ready".
+   *
+   * Returns the engine adopted, if any. Takes the lifecycle lock: a request that
+   * arrives during startup must not reach acquire while adoption is half-done.
+   */
+  async adoptResident(): Promise<string | null> {
+    return this.withLock(async () => {
+      let adopted: string | null = null;
+      for (const h of this.engines.values()) {
+        const probe = await h.adapter.probe().catch((err: Error) => {
+          warn("startup probe failed", { engine: h.config.name, error: err.message });
+          return null;
+        });
+        if (!probe) continue;
+
+        if (probe.loaded) {
+          h.state = "ready";
+          h.readyAtMs = this.now();
+          h.lastError = null;
+          // The idle clock starts here, not at 0. Handles are built with
+          // lastUsedMs = 0, so an adopted engine would otherwise read as idle
+          // since the epoch and be swept by the very first idle tick 30s later -
+          // evicting an engine the loader just chose to adopt. The home engine is
+          // exempt from idle eviction anyway, but a guest adopted at startup
+          // should get its full grace period.
+          h.lastUsedMs = this.now();
+          if (adopted && adopted !== h.config.name) {
+            // Only one engine can be resident on this hardware. Adopting the
+            // first and warning is the honest option; silently picking one would
+            // leave the other holding memory with nothing scheduled to stop it.
+            warn("more than one engine reports a loaded model; the others will not be stopped on swap", {
+              adopted,
+              alsoLoaded: h.config.name,
+            });
+            continue;
+          }
+          adopted = h.config.name;
+          info("engine already resident at startup", { engine: h.config.name, model: probe.modelName ?? undefined });
+        } else if (probe.reachable) {
+          h.state = "stopped";
+          info("engine unit is up but no model is loaded", { engine: h.config.name });
+        }
+      }
+      this.resident = adopted;
+      return adopted;
+    });
+  }
+
   /** Stop whatever is resident, freeing the GPUs. */
   async evict(reason = "explicit"): Promise<{ evicted: string | null; stopped: StopOutcome }> {
     return this.withLock(async () => {

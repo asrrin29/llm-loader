@@ -63,7 +63,19 @@ interface Fixture {
   mem: { current: number };
 }
 
-async function startFixture(opts: { apiKey?: string | null; failMayaStart?: boolean; failMem?: boolean } = {}): Promise<Fixture> {
+async function startFixture(
+  opts: {
+    apiKey?: string | null;
+    failMayaStart?: boolean;
+    failMem?: boolean;
+    /**
+     * Start with strata already loaded and its unit active - the state this box
+     * actually boots into, because strata.service is enabled at boot. Adoption
+     * then runs before the port opens, exactly as in src/index.ts.
+     */
+    residentAtBoot?: boolean;
+  } = {},
+): Promise<Fixture> {
   const strata = new FakeEngine({ modelLevel: true, modelName: "qwen-test", apiKey: STRATA_KEY, dashboard: true });
   const maya = new FakeEngine({ modelLevel: false, apiKey: null, dashboard: true });
   const strataPort = await strata.start();
@@ -147,6 +159,12 @@ async function startFixture(opts: { apiKey?: string | null; failMayaStart?: bool
   server.on("upgrade", (req, socket, head) => handleUpgrade(req, socket, head, deps));
   // Same reason as FakeEngine.stop: the fixture's own fetch() sockets are
   // keep-alive, and server.close() would otherwise wait on them forever.
+
+  if (opts.residentAtBoot) {
+    strata.loaded = true;
+    units.strata.active = true;
+    await scheduler.adoptResident();
+  }
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const loaderPort = (server.address() as { port: number }).port;
@@ -568,6 +586,64 @@ test("unknown paths with nothing resident are a 404 that says so", async () => {
     const res = await f.request("/some/thing");
     assert.equal(res.status, 404);
     assert.match(res.body, /no engine is resident/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an engine already loaded at startup is still stopped when a swap needs it out", async () => {
+  // This is the state on tbr-llm02: strata.service is enabled at boot, so the
+  // loader starts with a model already resident. Adoption used to only *report*
+  // that, leaving scheduler.resident = null. acquire() then read "nothing
+  // resident", skipped stopEngine - and with it the memory floor, which is
+  // checked inside stopEngine - and started a second engine beside the first.
+  // The second could not allocate and exited: "unit exited before becoming
+  // ready (state=failed/failed)". The symptom pointed at the new engine; the
+  // cause was the one that was never stopped.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    assert.equal(f.scheduler.status().resident, "strata", "startup adoption must record the resident engine");
+
+    const res = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek", messages: [] }),
+    });
+    assert.equal(res.status, 200, res.body);
+    assert.equal(f.units.strata.stopped, 1, "the engine resident at startup must be stopped on swap");
+    assert.equal(f.scheduler.status().resident, "maya");
+  } finally {
+    await f.close();
+  }
+});
+
+test("adoption does not claim a resident engine when nothing is loaded", async () => {
+  // The other half: adoption must not invent a resident engine. If it did, the
+  // first request would try to stop an engine that was never running.
+  const f = await startFixture();
+  try {
+    assert.equal(f.scheduler.status().resident, null);
+    assert.equal(f.units.strata.stopped, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a swap after adoption still enforces the memory floor", async () => {
+  // The memory check lives inside stopEngine, so it only runs when the scheduler
+  // knows something is resident. Before adoption recorded it, a swap from a
+  // boot-loaded engine skipped the floor entirely and OOM-asked the kernel.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    f.mem.current = 500; // below requiredMemMb for either engine
+    const res = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek", messages: [] }),
+    });
+    assert.equal(res.status, 503, `expected the memory floor to refuse the swap, got ${res.status}: ${res.body}`);
+    assert.match(res.body, /MemAvailable|memory/i, "the refusal must name memory as the reason");
+    assert.equal(f.units.maya.started, 0, "must not start an engine the memory floor has refused");
   } finally {
     await f.close();
   }

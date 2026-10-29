@@ -5,7 +5,7 @@
 // making sure that on shutdown we do not orphan an engine holding 60 GB.
 import http from "node:http";
 import { existsSync } from "node:fs";
-import { loadConfig, resolveConfigPath, ConfigError } from "./config.ts";
+import { loadConfig, resolveConfigPath, memoryFloorGaps, ConfigError } from "./config.ts";
 import { Scheduler } from "./scheduler.ts";
 import { createAdapter, warnOnAdapterGaps, resolveApiKey, type FetchFn } from "./adapters.ts";
 import { Systemctl, defaultExec } from "./systemd.ts";
@@ -85,6 +85,18 @@ async function main(): Promise<void> {
     listen: `${config.listen.host}:${config.listen.port}`,
   });
 
+  // A missing required_mem_mb entry silently turns off the wait for memory
+  // reclaim before an engine starts. That failure shows up as the *new* engine
+  // dying during startup rather than as a loader error, so it is worth naming at
+  // boot - by then it is far from the event that will be hard to explain.
+  const noFloor = memoryFloorGaps(config);
+  if (noFloor.length) {
+    warn("no memory floor configured for these engines; a swap to them will not wait for reclaim", {
+      engines: noFloor.join(","),
+      fix: "set policy.required_mem_mb for them, or 0 to mean deliberately none",
+    });
+  }
+
   const mem = new ProcMemReader();
   const fetchFn: FetchFn = (u, init) => fetch(u, init);
 
@@ -123,26 +135,23 @@ async function main(): Promise<void> {
     }
   });
 
+  // Adopt whatever is already up, BEFORE the port opens. On this box
+  // strata.service starts at boot, so the loader routinely begins with an engine
+  // already loaded. This is not only a reporting step: adoptResident records it as
+  // resident, which is what makes a later swap stop it and check the memory floor
+  // before starting another engine. Recording nothing let a second engine start
+  // beside it and fail to allocate.
+  //
+  // Order matters. Probing takes up to a few seconds per engine, and a request
+  // arriving mid-probe would see resident = null and skip the stop - the same bug,
+  // intermittently. Serve only once the scheduler knows the truth.
+  await scheduler.adoptResident();
+
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(config.listen.port, config.listen.host, () => resolve());
   });
   info("listening", { host: config.listen.host, port: config.listen.port });
-
-  // Report what is already up. On this box strata.service starts at boot, so the
-  // loader routinely begins with an engine resident and must not treat that as
-  // unknown state.
-  for (const handle of scheduler.engines.values()) {
-    const probe = await handle.adapter.probe();
-    if (probe.loaded) {
-      handle.state = "ready";
-      handle.readyAtMs = Date.now();
-      info("engine already resident at startup", { engine: handle.config.name });
-    } else if (probe.reachable) {
-      handle.state = "stopped";
-      info("engine unit is up but no model is loaded", { engine: handle.config.name });
-    }
-  }
 
   // Idle policy needs a clock of its own: a client that stops making requests
   // must still result in the hardware being freed.
