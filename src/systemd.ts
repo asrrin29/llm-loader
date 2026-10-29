@@ -21,12 +21,20 @@ export class SystemdError extends Error {
   readonly unit: string;
   readonly action: string;
   readonly stderr: string;
-  constructor(unit: string, action: string, message: string, stderr = "") {
-    super(`systemd: ${action} ${unit} failed: ${message}`);
+  /** The exact command that failed, when the caller has it. */
+  readonly command: string;
+  constructor(unit: string, action: string, message: string, stderr = "", command = "") {
+    // The command line is in the message on purpose. "sudo: interactive
+    // authentication is required" is a *sudo* failure, and sudo only asks for a
+    // password when the argv matched no NOPASSWD rule - which is unobservable
+    // unless the message says what was run. That is how a dropped verb hid for
+    // as long as it did.
+    super(`systemd: ${action} ${unit} failed: ${message}${command ? ` [ran: ${command}]` : ""}`);
     this.name = "SystemdError";
     this.unit = unit;
     this.action = action;
     this.stderr = stderr;
+    this.command = command;
   }
 }
 
@@ -96,16 +104,46 @@ export class Systemctl {
    */
   private static readonly PRIVILEGED = new Set(["start", "stop", "restart"]);
 
-  private args(action: string, ...rest: string[]): { file: string; argv: string[] } {
-    const argv = ["--no-pager", ...(this.scope === "user" ? ["--user"] : []), ...rest];
+  /**
+   * Build the argv for one systemctl call.
+   *
+   * Flags come before the verb, then the verb, then the unit. That order is not
+   * cosmetic: `systemctl --no-pager show unit.service` is valid and
+   * `systemctl --no-pager unit.service` is not - systemctl treats the first
+   * non-option argument as the verb and answers "Unknown command verb". An
+   * earlier version took `action` as a parameter and never put it in the array,
+   * so every call was malformed; through sudo it surfaced as a password prompt
+   * because no NOPASSWD rule matches an argv with no verb in it.
+   *
+   * test/systemd.test.ts asserts these argv strings appear verbatim in
+   * deploy/sudoers.d/llm-loader, because the two files must agree exactly and
+   * nothing else checks that they do.
+   */
+  private args(action: string, unit: string, ...extra: string[]): { file: string; argv: string[] } {
+    const argv = [
+      "--no-pager",
+      ...(this.scope === "user" ? ["--user"] : []),
+      action,
+      unit,
+      ...extra,
+    ];
     const privileged = this.useSudo && Systemctl.PRIVILEGED.has(action);
     return privileged ? { file: "sudo", argv: ["-n", "systemctl", ...argv] } : { file: "systemctl", argv };
   }
 
-  private async run(action: string, unit: string, extra: string[] = [], timeoutMs?: number): Promise<ExecResult> {
+  private async run(
+    action: string,
+    unit: string,
+    extra: string[] = [],
+    timeoutMs?: number,
+  ): Promise<ExecResult & { command: string }> {
     const { file, argv } = this.args(action, unit, ...extra);
-    debug("systemctl", { action, unit, scope: this.scope });
-    return this.exec(file, argv, timeoutMs);
+    const command = `${file} ${argv.join(" ")}`;
+    // Log what will actually be exec'd, not what was intended. The intent was
+    // already logged here and still told us nothing about the failure.
+    debug("systemctl", { file, argv: argv.join(" "), scope: this.scope });
+    const res = await this.exec(file, argv, timeoutMs);
+    return { ...res, command };
   }
 
   /**
@@ -116,7 +154,7 @@ export class Systemctl {
     const props = ["LoadState", "ActiveState", "SubState", "UnitFileState", "MainPID"];
     const res = await this.run("show", unit, props.map((p) => `--property=${p}`), 10_000);
     if (res.code !== 0) {
-      throw new SystemdError(unit, "show", res.stderr.trim() || `exit ${res.code}`, res.stderr);
+      throw new SystemdError(unit, "show", res.stderr.trim() || `exit ${res.code}`, res.stderr, res.command);
     }
     const parsed = new Map<string, string>();
     for (const line of res.stdout.split("\n")) {
@@ -137,7 +175,7 @@ export class Systemctl {
     // `start` blocks until the unit is active (Type=simple: until fork), so a
     // non-zero exit means the unit could not be launched at all.
     if (res.code !== 0) {
-      throw new SystemdError(unit, "start", res.stderr.trim() || `exit ${res.code}`, res.stderr);
+      throw new SystemdError(unit, "start", res.stderr.trim() || `exit ${res.code}`, res.stderr, res.command);
     }
   }
 
@@ -149,14 +187,14 @@ export class Systemctl {
   async stop(unit: string, timeoutMs = 180_000): Promise<void> {
     const res = await this.run("stop", unit, [], timeoutMs);
     if (res.code !== 0) {
-      throw new SystemdError(unit, "stop", res.stderr.trim() || `exit ${res.code}`, res.stderr);
+      throw new SystemdError(unit, "stop", res.stderr.trim() || `exit ${res.code}`, res.stderr, res.command);
     }
   }
 
   async restart(unit: string, timeoutMs = 180_000): Promise<void> {
     const res = await this.run("restart", unit, [], timeoutMs);
     if (res.code !== 0) {
-      throw new SystemdError(unit, "restart", res.stderr.trim() || `exit ${res.code}`, res.stderr);
+      throw new SystemdError(unit, "restart", res.stderr.trim() || `exit ${res.code}`, res.stderr, res.command);
     }
   }
 

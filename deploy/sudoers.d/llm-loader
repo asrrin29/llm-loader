@@ -23,6 +23,14 @@
 # so the loader runs `systemctl show` directly. That is what keeps this grant free
 # of wildcards, and it means a compromised loader cannot use it to inspect
 # arbitrary units as root.
+#
+# `restart` is deliberately NOT granted. The loader's teardown sequence is
+# drain -> stop -> wait for memory reclaim -> start, and a restart would skip the
+# reclaim step and hand an engine the RAM its predecessor had not released yet.
+# Nothing in src/ calls restart(). If that changes, add the grant here at the same
+# time: test/systemd.test.ts asserts every start/stop the shipped config implies is
+# granted verbatim, but it does not cover restart, so an ungranted restart would
+# only show up on the host as a password prompt.
 
 asrrin29 ALL=(root) NOPASSWD: \
     /usr/bin/systemctl --no-pager start strata.service, \

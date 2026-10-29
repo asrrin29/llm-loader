@@ -1,7 +1,10 @@
 // Tests for the systemctl and memory boundaries. Both are exercised with fakes:
 // systemd is offline in this container, and the engines are not installed here.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+
+import { loadConfig } from "../src/config.ts";
 
 import { Systemctl, SystemdError, type ExecFn, type ExecResult } from "../src/systemd.ts";
 import { parseMemAvailableMb, waitForMemory, type MemReader } from "../src/mem.ts";
@@ -41,6 +44,13 @@ test("status parses systemctl show output into a typed record", async () => {
   // Must request the specific properties, not a bare `show`.
   assert.match(calls[0].args.join(" "), /--property=LoadState/);
   assert.match(calls[0].args.join(" "), /--property=MainPID/);
+  // `show` itself, in the right position. Dropping the verb made systemctl
+  // answer "Unknown command verb 'strata.service'"; reads are unprivileged so
+  // that failure never reached sudo and stayed invisible far longer.
+  assert.ok(
+    calls[0].args.includes("show") && calls[0].args.indexOf("show") < calls[0].args.indexOf("strata.service"),
+    `show must be the verb, before the unit: ${calls[0].args.join(" ")}`,
+  );
 });
 
 test("an unknown unit reports loadState not-found rather than throwing", async () => {
@@ -89,6 +99,14 @@ test("only start/stop/restart are elevated; reads are not", async () => {
     assert.deepEqual(calls[0].args.slice(0, 2), ["-n", "systemctl"]);
     // --no-pager is part of argv, so it must appear in the sudoers pattern.
     assert.ok(calls[0].args.includes("--no-pager"), "--no-pager is part of the sudoers match");
+    // The verb must be in argv, after the flags. It used to be taken as a
+    // parameter and never inserted, so every call was `systemctl --no-pager
+    // x.service` - no verb, no sudoers match, and a password prompt instead.
+    assert.deepEqual(
+      calls[0].args,
+      ["-n", "systemctl", "--no-pager", verb, "x.service"],
+      `${verb} must appear in argv after the flags`,
+    );
   }
 
   const reads = ["status", "isFullyStopped"] as const;
@@ -192,4 +210,51 @@ test("waitForMemory never sleeps past the deadline", async () => {
   const started = Date.now();
   await waitForMemory(new FakeMem([0]), 1000, { timeoutMs: 30, pollMs: 1000 });
   assert.ok(Date.now() - started < 200, "a huge pollMs must not overshoot the timeout");
+});
+
+test("every engine unit in the shipped config is covered by the shipped sudoers file", async () => {
+  // The bug this exists for: src/systemd.ts and deploy/sudoers.d/llm-loader must
+  // agree on the exact argument string, and nothing else checked that they did.
+  // A dropped verb, a reordered flag, or a fourth engine added to the config
+  // without a matching grant all fail the same way on the host only - as
+  // "sudo: interactive authentication is required" - with the test suite green.
+  const config = await loadConfig(new URL("../loader.example.jsonc", import.meta.url).pathname);
+  const sudoers = readFileSync(new URL("../deploy/sudoers.d/llm-loader", import.meta.url).pathname, "utf8");
+
+  // Join the continuation lines the way sudo itself would.
+  const granted = new Set(
+    sudoers
+      .replace(/\\\r?\n\s*/g, " ")
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("#") && l.includes("NOPASSWD"))
+      .flatMap((l) => l.slice(l.indexOf("NOPASSWD:") + 9).split(","))
+      .map((c) => c.trim())
+      .filter(Boolean),
+  );
+  assert.ok(granted.size > 0, "the sudoers file must grant something");
+
+  for (const engine of config.engines) {
+    if (engine.unitScope !== "system") continue; // user scope needs no elevation
+    for (const verb of ["start", "stop"]) {
+      const { exec, calls } = fakeExec();
+      const sc = new Systemctl("system", exec, true);
+      await (sc[verb as "start" | "stop"])(engine.unit);
+
+      // sudo matches on the command it is about to run, not on the whole
+      // invocation: the loader execs `sudo -n systemctl ...`, and sudo resolves
+      // that unqualified `systemctl` through secure_path to the absolute path
+      // sudoers names. So the string that has to appear in the grant is argv
+      // with `sudo` and `-n` removed.
+      const argv = calls[0].args;
+      assert.equal(calls[0].file, "sudo", "system-scope mutations must be elevated");
+      assert.deepEqual(argv.slice(0, 2), ["-n", "systemctl"], "sudo -n, then systemctl");
+      // Replace the bare `systemctl` with the absolute path sudo resolves it to,
+      // and keep the rest of the argv exactly as built.
+      const command = ["/usr/bin/systemctl", ...argv.slice(2)].join(" ");
+      assert.ok(
+        granted.has(command),
+        `${command} is not granted by deploy/sudoers.d/llm-loader.\nGranted: ${[...granted].join("\n           ")}`,
+      );
+    }
+  }
 });
