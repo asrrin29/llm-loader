@@ -410,15 +410,14 @@ export class Scheduler {
   /**
    * Take ownership of an engine that is already serving when the loader starts.
    *
-   * On this box strata.service is enabled at boot, so the loader routinely comes
-   * up to an engine that is already loaded. Merely *reporting* that is not
-   * enough: `resident` is what acquire consults before starting anything else, so
-   * an adopted engine that is not recorded as resident gets left running while a
-   * second engine starts beside it. Two consequences, both observed on the host:
-   * the outgoing engine is never stopped, and the memory floor is never checked -
-   * that check lives inside stopEngine, which is skipped when `current` is null.
-   * The new engine then fails to allocate and exits, reported as "unit exited
-   * before becoming ready".
+   * A home engine enabled at boot means the loader often starts with an engine
+   * already loaded. Reporting that is not enough. `resident` is what acquire
+   * consults before starting anything else, so an engine that is running but not
+   * recorded as resident is left running while a second engine starts beside it.
+   * Two results follow: the first engine is never stopped, and the memory floor is
+   * never checked, because that check is inside stopEngine and stopEngine is not
+   * called when nothing is recorded as resident. The new engine then fails to
+   * allocate and exits, reported as "unit exited before becoming ready".
    *
    * Returns the engine adopted, if any. Takes the lifecycle lock: a request that
    * arrives during startup must not reach acquire while adoption is half-done.
@@ -485,12 +484,12 @@ export class Scheduler {
   }
 
   /**
-   * Idle policy. Guests are evicted so shared hardware is genuinely free between
-   * sessions; the home engine is left warm unless a swap needs it out.
+   * Idle policy. Guests are evicted so the shared hardware is genuinely free
+   * between sessions. The home engine is left warm unless a swap needs it out.
    *
-   * Declines are reported with a reason rather than as a bare null: "why is
-   * Maya still loaded?" is the first question this box's status page has to
-   * answer, and the answer is usually one of these cases.
+   * A decline carries a reason instead of returning null. "Why is this engine
+   * still loaded?" is the first question the status page has to answer, and the
+   * answer is one of these cases.
    */
   async evictIdle(): Promise<{ evicted: string | null; declined?: string; stopped: StopOutcome }> {
     const declined = (reason: string) => ({ evicted: null, declined: reason, stopped: { ok: true as const } });

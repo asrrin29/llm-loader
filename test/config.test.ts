@@ -234,10 +234,9 @@ test("with no argument, a local loader.jsonc is used first", () => {
 });
 
 test("with no argument, the installed config is found at /etc/llm-loader", () => {
-  // The deployed case. Before this, the default was the bare relative name, so
-  // under systemd it resolved against WorkingDirectory and failed with ENOENT
-  // against a config that plainly exists - which is what led to hand-symlinking
-  // the config into the install tree, where the next rsync --delete removed it.
+  // The installed case. A relative default resolves against the service's
+  // WorkingDirectory, so the installed path has to be reachable on its own. A
+  // symlink into the install tree does not solve it: rsync --delete removes it.
   const exists = (p: string) => p === "/etc/llm-loader/loader.jsonc";
   assert.equal(resolveConfigPath("", exists), "/etc/llm-loader/loader.jsonc");
 });

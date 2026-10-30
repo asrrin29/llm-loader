@@ -2,38 +2,40 @@
   // llm-loader configuration. Copy to loader.config.jsonc and edit.
   // JSONC: // comments are stripped before parsing.
   //
-  // Every value marked TODO-HOST is a fact about the GPU box that probe-host.sh
-  // is meant to confirm. They are placeholders, not guesses to ship with.
+  // Every value marked TODO-HOST is a fact about the GPU host. tools/probe-host.sh
+  // confirms it. Do not ship a placeholder.
 
   "listen": {
-    "host": "127.0.0.1",          // loopback only by default; both engines default the same way
-    "port": 8123,                 // the port clients already use; never change it for clients
-    "api_key": null               // null = no auth. Set a string (or array) to require one.
+    "host": "127.0.0.1",          // loopback by default; the engines bind loopback too
+    "port": 8123,                 // the port clients already use; do not change it for clients
+    "api_key": null               // null = no authentication. A string, or an array of
+                                  // accepted keys, requires one.
   },
 
   "policy": {
-    // "Home" engine: kept resident, and restored eagerly whenever a guest goes idle.
-    // null disables pinning, so an idle loader holds nothing.
+    // The engine kept loaded between requests. It is started again as soon as a
+    // guest goes idle. null pins no engine, so an idle loader holds no model.
     "home_engine": "strata",
 
-    // A guest engine is evicted this long after its last request, and memory is handed
-    // back to the home engine. Short enough to free the GPUs between tasks, long enough
-    // not to ping-pong during one working session.
+    // A guest engine is stopped this long after its last request, and its memory
+    // returns to the engine above. Short enough to free the GPUs between tasks,
+    // long enough that one working session does not stop and restart the engine
+    // between requests.
     "guest_idle_evict_s": 600,
 
-    // How long a request for a cold model may wait for it to warm.
-    // 0 = wait as long as it takes (the ratified default). Set a number to instead get
-    // 503 + Retry-After past that point.
+    // How long a request for a model that is not loaded waits while it loads.
+    // 0 waits as long as it takes. A number returns 503 with Retry-After after that long.
     "max_wait_s": 0,
 
-    // While warming, a streaming request gets SSE comment lines (": warming\n\n"), which
-    // are legal SSE and ignored by OpenAI-compatible parsers. Keeps client idle timeouts
-    // from firing during a multi-minute load. 0 disables.
+    // While an engine's model is loading, a streaming request receives SSE comment lines
+    // (": warming\n\n"). They are valid SSE and OpenAI-compatible parsers ignore
+    // them, so a client's idle timeout does not fire during a multi-minute load.
+    // 0 disables this.
     "keepalive_comment_s": 15,
 
-    // Readiness polling. Generous on purpose: a 340 GB DeepSeek expert load and a 33-shard
-    // GGUF load both take minutes, and a short timeout is the failure mode that killed a
-    // backend mid-load on this hardware before (LocalAI exitCode=120).
+    // Readiness polling. These are long on purpose. A large MoE expert file and a
+    // multi-shard GGUF both take minutes to load, and a timeout shorter than the
+    // load fails an engine that was working.
     "ready_poll_s": 5,
     "ready_timeout_s": {
       "strata": 600,
@@ -41,109 +43,113 @@
       "maya-ds4": 1800
     },
 
-    // MemAvailable must clear this many MB before an engine is started. Measured on
-    // tbr-llm02 (tools/llm-loader-host-probe.txt, 2026-10-28):
-    //     MemTotal:      64508564 kB  = 62996 MB
-    //     MemAvailable:   7687016 kB  =  7506 MB   <- with strata resident
-    // The 55 GB gap between those is an UPPER BOUND on what one engine holds - it includes
-    // everything else running on the box. It is still the number that matters: it says a
-    // swap on this hardware is a full teardown, not a squeeze. A swap must fully stop the
-    // old engine and poll for reclaim; a fixed sleep is not enough.
+    // MemAvailable must be at least this many MB before the loader starts an engine.
     //
-    // Every engine needs an entry. An engine with no entry is treated as needing 0 MB,
-    // which skips the reclaim wait entirely and starts it against memory its predecessor
-    // has not released yet - and that failure surfaces as the NEW engine dying during
-    // startup, not as a loader error. 0 is only correct for an engine that holds no host
-    // RAM. The loader warns at startup naming engines with no floor.
-    //
-    // Why one value for all three: they are the same class of engine on the same box, and
-    // inventing per-engine numbers without measuring each one is false precision. This is
-    // MemTotal minus ~13 GB of headroom, and it is comfortably below what a clean stop
-    // should restore (~61 GB), so it will not spuriously refuse a swap. Erring high is the
-    // intended bias: a 503 that names memory is better than an OOM-kill.
-    //
-    // Two bounds worth knowing: a floor above MemTotal can never be met, so every swap to
-    // that engine is refused after reclaim_timeout_s. To tighten these per engine, load it
-    // alone and read its actual high-water mark:
+    // Measure it. Load one engine alone and compare the two readings:
     //     grep MemAvailable /proc/meminfo                      # before
     //     # load the model, then:
     //     grep MemAvailable /proc/meminfo                      # after
-    // The difference is what that engine costs; set its floor to MemTotal minus that.
+    // The difference is what that engine uses. Set its floor to MemTotal minus that,
+    // with room left for everything else on the host.
+    //
+    // The defaults below are MemTotal minus about 13 GB on a 63 GB host. That host
+    // shows 7.5 GB available with one engine resident. The roughly 55 GB between the
+    // two is an upper bound on what one engine holds, because it includes everything
+    // else running. It still shows what matters: on this class of hardware a swap is
+    // a full stop of the old engine followed by waiting for memory to come back. A
+    // fixed delay is not enough.
+    //
+    // Every engine needs an entry. An engine with no entry is treated as needing
+    // 0 MB. The loader then starts it before the previous engine's memory has
+    // returned, and the failure appears as the new engine dying during startup
+    // rather than as a loader error. 0 is correct only for an engine that uses no
+    // host memory. The loader warns at startup and names any engine with no floor.
+    //
+    // These three are equal because they are the same class of engine on the same
+    // host. A per-engine number that was never measured is not more accurate. The
+    // value stays well below what a clean stop restores, so it does not refuse a
+    // swap that would work. Setting it high is the safer error: a 503 that names
+    // memory is better than an out-of-memory kill.
+    //
+    // A floor above MemTotal can never be met, so every swap to that engine is
+    // refused after reclaim_timeout_s.
     "required_mem_mb": {
       "strata": 50000,
       "maya-glm": 50000,
       "maya-ds4": 50000
     },
     // After stopping an engine, poll MemAvailable until it clears the next engine's
-    // requirement; give up after this long rather than starting a doomed load.
+    // requirement. Give up after this long rather than starting a load that cannot
+    // fit.
     "reclaim_timeout_s": 120,
 
-    // A start that fails is retried this many times before the request gets an error.
+    // A failed start is retried this many times before the request returns an error.
     "start_retries": 1
   },
 
-  // One entry per engine. Engines are mutually exclusive by construction: the scheduler
-  // holds a single lock over them.
+  // One entry per engine. Only one engine runs at a time: the scheduler holds a
+  // single lock across all of them.
   "engines": [
     {
       "name": "strata",
       "adapter": "strata",
-      // VERIFIED: strata.service already exists on tbr-llm02 as a SYSTEM unit
-      // (User=asrrin29, ExecStart=setup.sh, Restart=on-failure, multi-user.target).
-      // Use it as-is; the loader only calls systemctl start/stop strata.
+      // Use the unit the host already has, in its existing form. The loader only
+      // calls systemctl start and systemctl stop for it.
       "unit": "strata.service",
       "unit_scope": "system",
-      // TODO-HOST: change "port": 8123 -> 8124 in strata-iq3_s.json once the loader owns 8123.
+      // TODO-HOST: change "port": 8123 to 8124 in strata-iq3_s.json once the
+      // loader owns 8123.
       "base_url": "http://127.0.0.1:8124",
-      // Required upstream: /v1/chat/completions on Strata needs the key (only /health is keyless).
-      // Same value as "api_key" in strata-iq3_s.json; read from env, never stored in this file.
+      // Required. /v1/chat/completions on Strata needs the key; only /health is
+      // keyless. This is the same value as "api_key" in strata-iq3_s.json. It is
+      // read from the environment and never stored in this file.
       "api_key_env": "LOADER_STRATA_API_KEY",
-      // Strata logs to its own file, not the journal (config "log" key). On engine failure the
-      // loader tails this rather than journalctl - the journal only shows setup.sh's stdout.
+      // Strata writes its own log file (the "log" key in its config) instead of the
+      // journal. The journal carries only setup.sh's output. On a failed start the
+      // loader reads this file.
       "log_path": "/home/asrrin29/Strata/strata-iq3_s.log",
 
-      // Strata's unit can be active with the model asleep - that is normal. Readiness
-      // therefore has two levels: the port answers, then the model is loaded.
-      // Verified live on tbr-llm02: GET /health needs NO api_key and returns
-      // {status, loaded, model, max_context, service:"strata"} - so readiness needs no secret.
-      // /v1/models, /props and /status all return 401 without a key.
+      // Strata's unit can be active with the model unloaded. That is normal.
+      // Readiness therefore has two levels: the port answers, then the model loads.
+      // GET /health needs no key and returns {status, loaded, model, max_context}.
+      // /v1/models, /props and /status return 401 without a key.
       "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "loaded" },
-      "load_path": "/load",                  // POST; also honours /v1/load
-      "unload_path": "/unload"               // POST; 409 while a request runs, ?wait=1 to wait
-      // No log_path here. This key appeared twice in earlier versions of this file
-      // and JSON kept only the last one, silently discarding the real path above
-      // in favour of a placeholder. The loader now rejects duplicate keys rather
-      // than picking one.
+      // Do not repeat a key inside one object. JSON keeps only the last value and
+      // reports no error, so the earlier one is discarded without warning. The
+      // loader rejects a config with duplicate keys and names the line.
+      "load_path": "/load",        // POST; also accepts /v1/load
+      "unload_path": "/unload"     // POST; 409 while a request is in flight, ?wait=1 to wait
     },
     {
       "name": "maya-glm",
       "adapter": "maya",
-      // VERIFIED (2026-10-28, user-created): maya-glm.service is a CONCRETE system unit,
-      // not the llm-engine@ template. Like maya-ds4 it does NOT start at boot and uses
-      // Restart=no, so the loader is the only thing that starts it. All engine flags live
-      // in the engine's own JSON; GLM-5.3 is launched by run-maya-maya-s-v2-iq2_xxs-hip.sh.
+      // A concrete system unit, not the llm-engine@ template. It does not start at
+      // boot and uses Restart=no, so the loader is the only thing that starts it.
+      // The engine's flags live in its own JSON, not in the unit.
       "unit": "maya-glm.service",
       "unit_scope": "system",
       "base_url": "http://127.0.0.1:8126",   // TODO-HOST: confirm during testing
       "api_key_env": "LOADER_MAYA_API_KEY",
-      // Maya has no documented model-level load/unload: unit up == model usable.
+      // Maya has no model-level load or unload endpoint. A running unit means the
+      // model is usable, so readiness is "the port answers".
       "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "reachable" },
       "load_path": null,
       "unload_path": null,
-      // null means: read the journal for this unit (journalctl -u maya-glm.service).
-      // That is the right default for an engine the loader starts with systemctl -
-      // its output is already there, already filtered to the unit, and there is no
-      // path to mistype. Set a path only if the engine writes a log the journal
-      // does not carry; a leading ~ is expanded, but an absolute path is clearer.
+      // null reads the journal for this unit (journalctl -u maya-glm.service). That
+      // is the right default for an engine the loader starts with systemctl: its
+      // output is already there, already filtered to the unit, and there is no path
+      // to mistype. Set a path only if the engine writes a log the journal does not
+      // carry. A leading ~ is expanded to the service user's home, but an absolute
+      // path is clearer.
       "log_path": null
     },
     {
       "name": "maya-ds4",
       "adapter": "maya",
-      // VERIFIED (2026-10-28, user-created): concrete system unit, no boot start, Restart=no.
+      // Concrete system unit, no boot start, Restart=no. As above.
       "unit": "maya-ds4.service",
-      "unit_scope": "system",                 // matches the strata.service precedent (topology B)
-      "base_url": "http://127.0.0.1:8125",    // NOT 8080: something else owns 0.0.0.0:8080 here
+      "unit_scope": "system",
+      "base_url": "http://127.0.0.1:8125",    // not 8080: another service owns 0.0.0.0:8080
       "api_key_env": "LOADER_MAYA_API_KEY",
       "health": { "state_url": "/health", "models_url": "/v1/models", "ready_when": "reachable" },
       "load_path": null,
@@ -152,21 +158,21 @@
     }
   ],
 
-  // The loader's own model list. It never advertises an engine's /v1/models: Strata
+  // The loader's own model list. It does not read an engine's /v1/models. Strata
   // documents that the `model` field is not matched at all ("one server serves one
-  // model"), so aliases have to live here.
+  // model"), so the names clients use have to be defined here.
   "models": [
     {
       "id": "qwen3.8-flash-next-iq3_s",
       "engine": "strata",
-      // Strata ignores the incoming `model` field ("one server serves one model"), but the
-      // config's model_name is the honest thing to forward.
+      // Strata ignores the incoming `model` field, but its configured model_name is
+      // the correct value to forward.
       "upstream_model": "qwen3.8-flash-next-iq3_s",
       "owned_by": "strata",
-      "context_length": 262144        // verified: /health max_context and --max-context agree
+      "context_length": 262144        // must match the engine's own limit (Strata: max_context)
     },
     {
-      // TODO: confirm the GLM engine - no maya GLM config exists on tbr-llm02 (see above).
+      // TODO-HOST: confirm the GLM engine. No Maya GLM config was found on the host.
       "id": "glm-5.3-flash",
       "engine": "maya-glm",
       "upstream_model": "glm-5.3-flash",
@@ -182,8 +188,8 @@
     }
   ],
 
-  // Extra names clients may send for the same model. Mirrors Strata's own `aliases` idea,
-  // but applied by the loader so it works for every engine.
+  // Extra names clients may send for the same model. The loader applies these, so
+  // they work for every engine.
   "aliases": {
     "qwen": "qwen3.8-flash-next-iq3_s",
     "qwen3.8-flash": "qwen3.8-flash-next-iq3_s",

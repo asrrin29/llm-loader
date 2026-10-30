@@ -99,9 +99,9 @@ test("only start/stop/restart are elevated; reads are not", async () => {
     assert.deepEqual(calls[0].args.slice(0, 2), ["-n", "systemctl"]);
     // --no-pager is part of argv, so it must appear in the sudoers pattern.
     assert.ok(calls[0].args.includes("--no-pager"), "--no-pager is part of the sudoers match");
-    // The verb must be in argv, after the flags. It used to be taken as a
-    // parameter and never inserted, so every call was `systemctl --no-pager
-    // x.service` - no verb, no sudoers match, and a password prompt instead.
+    // The verb must be in argv, after the flags. A call of
+    // `systemctl --no-pager x.service` matches no sudoers pattern, so the verb
+    // belongs in the arguments and not only in the method name.
     assert.deepEqual(
       calls[0].args,
       ["-n", "systemctl", "--no-pager", verb, "x.service"],

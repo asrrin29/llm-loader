@@ -33,8 +33,8 @@ Test counts are deliberately not written here: they went stale the day they were
 - 2026-10-28 - **Topology B: SYSTEM units, `User=asrrin29`** - settled by the user's existing
   `strata.service` (system unit, `WantedBy=multi-user.target`, `Restart=on-failure`). My earlier
   user-services recommendation is WITHDRAWN: follow the existing practice. Consequence: the loader needs a
-  sudoers grant to control engine units (deploy/systemd/llm-loader.sudoers, verb+unit specific, no
-  NOPASSWD:ALL). Consequence 2: prefer CONCRETE per-engine units (`maya-ds4.service`) over the
+  sudoers grant to control engine units (deploy/sudoers.d/llm-loader, verb+unit specific, no
+  NOPASSWD:ALL). Consequence 2: use CONCRETE per-engine units (`maya-ds4.service`) rather than the
   `llm-engine@.service` template, because the engine's own config JSON already carries exe/args/port/env.
 - 2026-10-28 - **Engine flags/env/ports live in each engine's config JSON, not in unit files** - verified
   from `strata-iq3_s.json`: `exe`, `args[]`, `cwd`, `port`, `backend`, `gpu[]`, `env{}`, `log`, `api_key`,

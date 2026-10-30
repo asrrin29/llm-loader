@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// index.ts - entrypoint: load config, bind the front door, run the idle timer.
+// index.ts - entrypoint: read the config, listen on the port, run the idle timer.
 //
 // This file owns process-level concerns only: startup order, signal handling, and
 // making sure that on shutdown we do not orphan an engine holding 60 GB.
@@ -14,7 +14,7 @@ import { handleRequest, handleUpgrade, type RequestDeps } from "./http.ts";
 import { setLogLevel, info, warn, error as logError, type Level } from "./log.ts";
 
 function usage(): string {
-  return `llm-loader - OpenAI-compatible front door for local inference engines
+  return `llm-loader - OpenAI-compatible server in front of local inference engines
 
   llm-loader [config.jsonc] [--log-level debug|info|warn|error]
 
@@ -135,16 +135,15 @@ async function main(): Promise<void> {
     }
   });
 
-  // Adopt whatever is already up, BEFORE the port opens. On this box
-  // strata.service starts at boot, so the loader routinely begins with an engine
-  // already loaded. This is not only a reporting step: adoptResident records it as
-  // resident, which is what makes a later swap stop it and check the memory floor
-  // before starting another engine. Recording nothing let a second engine start
-  // beside it and fail to allocate.
+  // Adopt an already-running engine before the port opens. A home engine enabled at
+  // boot means the loader routinely starts with an engine loaded. adoptResident
+  // records it as resident, which is what makes a later swap stop it and check the
+  // memory floor before starting another engine. Without that record the scheduler
+  // treats the box as empty, starts a second engine beside it, and the new engine
+  // fails to allocate.
   //
-  // Order matters. Probing takes up to a few seconds per engine, and a request
-  // arriving mid-probe would see resident = null and skip the stop - the same bug,
-  // intermittently. Serve only once the scheduler knows the truth.
+  // This must finish before serving. Probing takes seconds per engine, and a
+  // request arriving mid-probe would see no resident engine and skip the stop.
   await scheduler.adoptResident();
 
   await new Promise<void>((resolve, reject) => {
@@ -176,7 +175,7 @@ async function main(): Promise<void> {
 
     // Stop accepting, but let in-flight generations finish rather than cutting
     // a client off mid-stream. Idle keep-alive sockets are not "in flight", so
-    // dropping them now is what stops a browser's warm connection from delaying
+    // closing them here is what stops a browser's kept-alive connection from delaying
     // shutdown by the whole grace period.
     server.close();
     server.closeIdleConnections();

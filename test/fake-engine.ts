@@ -1,6 +1,6 @@
-// A fake engine, over real HTTP, matching the shapes captured from Strata and
-// Maya on tbr-llm02. Used by the end-to-end tests so the front door is exercised
-// through an actual socket rather than a mock.
+// A fake engine served over real HTTP, with the response shapes of Strata and
+// Maya. The end-to-end tests use this so requests travel through an actual socket
+// instead of a mock.
 import http from "node:http";
 import net from "node:net";
 import { Buffer } from "node:buffer";

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# probe-host.sh - capture the facts llm-loader needs from the GPU host.
-# Read-only: changes nothing. Run on the Ubuntu box that hosts Strata / Project-Maya:
+# probe-host.sh - collect the facts about this host that llm-loader needs.
+# It changes nothing. Run it on the host that runs the engines:
 #   bash tools/probe-host.sh | tee llm-loader-host-probe.txt
-# Then paste that file back into the chat. No secrets are printed.
+# It prints no secrets. Keep the output out of git; it describes one machine.
 set -u
 
 sec() { printf '\n===== %s =====\n' "$1"; }
@@ -20,18 +20,18 @@ printf 'running as: %s (uid %s)\n' "$(id -un)" "$(id -u)"
 printf 'systemd running: '; (systemctl is-system-running 2>&1 | head -1) || true
 
 sec "node"
-# The loader's entrypoint is TypeScript, so whether .ts loads here is the single most
-# important fact about this host. Its absence from this probe is how an assumed version
-# reached the systemd unit and produced ERR_UNKNOWN_FILE_EXTENSION on the host.
+# Whether a .ts file can be run here is the most important fact this script collects,
+# because the entrypoint is TypeScript and a wrong assumption appears in the journal as
+# ERR_UNKNOWN_FILE_EXTENSION.
 #
-# Do not reason from `node -v`. Whether type stripping is ON BY DEFAULT is a property of
-# the build, not the version: tbr-llm02's /usr/bin/node reports v22.22.1 and rejects a
-# bare .ts file, while a v22.23.3 accepts one unflagged. The probe below is therefore the
-# only trustworthy signal, and it is run against every binary, not just the shell's.
+# Do not reason from `node -v`. Whether type stripping is enabled by default is a property
+# of the build, not of the version, so two nearby versions can behave differently. The test
+# below is the only reliable signal, and it runs against every Node binary found, not only
+# the one this shell resolves.
 #
-# Also note a shell resolves `node` from PATH (nvm, asdf, apt, ~/.local/bin) while
-# systemd uses a short restricted PATH, so the binary your terminal finds and the one a
-# service runs can be different builds entirely.
+# A shell resolves `node` through PATH (nvm, asdf, apt, ~/.local/bin). A service receives a
+# short restricted PATH. The binary in your terminal and the one a service runs can be
+# different builds.
 ts_support() {  # $1 = node binary; report how it can run a .ts file
   # MUST end in .ts: Node picks the loader from the extension, so a name like
   # .probe-ts-check.12345 is read as extension ".12345" and always fails, which

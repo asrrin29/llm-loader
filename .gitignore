@@ -44,3 +44,7 @@ Thumbs.db
 *~
 .vscode/
 .idea/
+
+# --- python bytecode (created by syntax checks) ---
+__pycache__/
+*.pyc

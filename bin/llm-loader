@@ -2,21 +2,19 @@
 # llm-loader launcher - works out how to run the TypeScript entrypoint.
 #
 # Why this exists: the entrypoint is a .ts file, and whether an interpreter can
-# load one is a property of that build, not of its version number. Node gained
-# type stripping via --experimental-strip-types in 22.6 and later made it the
-# default, but *which* releases have it on by default is not something a version
-# comparison can know: distro builds, feature backports and build flags all move
-# it. So this does not guess. It asks the interpreter it is about to use.
+# load one is a property of that build, not of its version number. Node added
+# type stripping in 22.6 behind --experimental-strip-types and enables it by
+# default in later builds, but distro packaging, backports and build flags all
+# change which builds have it on. Two binaries with close version numbers can
+# behave differently, so a version comparison cannot decide. This script asks the
+# interpreter it is about to use.
 #
-# That distinction is not theoretical. tbr-llm02's /usr/bin/node reports v22.22.1
-# and rejects a bare .ts file, while a v22.23.3 on the same project line accepts
-# one unflagged. A version table hard-coded the wrong answer for the first host
-# this was deployed to, and the unit failed with ERR_UNKNOWN_FILE_EXTENSION while
-# every test in the suite passed - because the tests run on an interpreter that
-# happens to support it.
+# Getting this wrong is hard to recognise from the error. A unit that receives
+# ERR_UNKNOWN_FILE_EXTENSION looks like a broken source tree, and the test suite
+# passes because it runs on whichever interpreter the developer has.
 #
-# No build step and no runtime dependencies are ratified design constraints, so
-# the shim stays here rather than moving into a compile step.
+# There is no build step and no runtime dependency, by design, so this launcher
+# exists instead of a compile step.
 
 set -eu
 

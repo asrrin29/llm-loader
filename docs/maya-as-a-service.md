@@ -1,8 +1,13 @@
 # Running Project Maya as a systemd service
 
-Status: **design options, nothing installed.** Strata is already a service on `tbr-llm02`
-(unit file not yet supplied); Maya is not. Maya currently lives at `/mnt/ollama_storage/project-maya`
-(`maya.py`, `maya.sh`, `build-hip/MAYA-BUILD.json`) and is started by hand.
+This document records the options considered before the Maya engine units existed, and the
+reasons for the choice made. Both Maya units now exist on the host and are managed by the
+loader. Read [`deploy/README.md`](../deploy/README.md) for the current setup; where this
+document and the units on the host disagree, the host is correct.
+
+The situation it was written against: Strata ran as a system service; Maya ran at
+`/mnt/ollama_storage/project-maya` (`maya.py`, `maya.sh`, `build-hip/MAYA-BUILD.json`)
+and was started by hand.
 
 ## What `maya.sh` actually is
 

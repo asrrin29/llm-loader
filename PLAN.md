@@ -1,7 +1,12 @@
-# llm-loader — design plan (v0, pre-code)
+# llm-loader — design plan
 
-Status: **design ratified (Q1-Q3), no implementation yet.** Remaining open questions are in §9.
-Session state lives in `.agent/`; `STATE.md` is the authoritative copy of the decision list.
+This is the design record from before the code was written, and it is kept as a record of
+why the design is what it is. It does not describe current behaviour. For that, read
+[`README.md`](README.md) and [`deploy/README.md`](deploy/README.md).
+
+Decisions Q1-Q3 were ratified and built. The open questions in §9 were answered during
+development; the answers are in `.agent/STATE.md`. Where this document and the code
+disagree, the code is correct.
 
 ## 1. What this is
 

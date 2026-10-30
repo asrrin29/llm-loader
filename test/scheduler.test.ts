@@ -1,5 +1,5 @@
-// Scheduler tests. systemd and both engines are faked, so the swap policy -
-// the part that costs 60 GB when it is wrong - is exercised with no hardware.
+// Scheduler tests. systemd and both engines are faked, so the swap policy is
+// tested with no hardware. A wrong decision here loads a model that does not fit.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 

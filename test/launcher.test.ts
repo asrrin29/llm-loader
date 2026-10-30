@@ -1,16 +1,13 @@
 // Tests for bin/llm-loader, the launcher the systemd unit calls.
 //
-// Its only job is to decide how to invoke the interpreter so that a .ts
-// entrypoint loads. That decision is made by *probing* the interpreter, not by
-// comparing version numbers, because whether type stripping is on by default is a
-// property of a build, not of its version: tbr-llm02's /usr/bin/node reports
-// v22.22.1 and rejects a bare .ts file, while a v22.23.3 accepts one. The
-// version table this launcher used to carry guessed wrong for the first host it
-// was deployed to, the unit died with ERR_UNKNOWN_FILE_EXTENSION, and every test
-// passed - because the tests ran on an interpreter that happened to support it.
+// Its only job is to decide how to invoke the interpreter so that a .ts file
+// loads. It decides by testing the interpreter, not by comparing version numbers.
+// Whether type stripping is enabled by default is a property of a build, not of a
+// version, so a version comparison cannot answer it.
 //
-// So the stubs below are built around what an interpreter *accepts*, not around
-// what it claims to be, which is the thing that actually broke.
+// The stubs below are therefore built around what an interpreter accepts, not what
+// it reports as its version. A stub that reports a version and behaves
+// inconsistently is the case to test for.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -88,7 +85,7 @@ test("an interpreter that runs .ts unflagged gets no flag", () => {
 test("an interpreter that needs the flag gets exactly the flag pair", () => {
   const dir = "/tmp/llm-loader-stub-flag";
   try {
-    // This is the tbr-llm02 shape: refuses a bare .ts, accepts the flagged one.
+    // Refuses a bare .ts, accepts the flagged one.
     const { out, code } = run(stubNode(dir, { version: "22.22.1", flag: true }), ...ARGS);
     assert.equal(code, 0, `expected success, got exit ${code}: ${out}`);
     assert.match(
@@ -104,9 +101,8 @@ test("an interpreter that needs the flag gets exactly the flag pair", () => {
 });
 
 test("the decision follows the interpreter, not the version string", () => {
-  // Two stubs that report the *same* version but disagree about .ts must be
-  // handled differently. A version table could not have done this, and it is the
-  // exact shape of the failure that took the unit down on tbr-llm02.
+  // Two interpreters reporting the same version must be handled differently if they
+  // behave differently. No version table can do this.
   const bareDir = "/tmp/llm-loader-stub-same-a";
   const flagDir = "/tmp/llm-loader-stub-same-b";
   try {
@@ -157,10 +153,10 @@ test("a missing node binary is reported, not thrown as ENOENT", () => {
 });
 
 test("the probe leaves no temporary directory behind", () => {
-  // Counting entries in a shared /tmp would be flaky, so read the probe path
-  // back from the stub, which records every .ts path it is handed. This caught a
-  // real leak: exec replaces the shell, so an EXIT trap alone never runs on the
-  // success path, and Restart=always would leave one directory behind per start.
+  // Counting entries in a shared /tmp would be flaky, so read the probe path back
+  // from the stub, which records every .ts path it is given. An EXIT trap alone is
+  // not enough: exec replaces the shell, so the trap never runs on the success path,
+  // and a restarting service would leave one directory behind per start.
   const dir = "/tmp/llm-loader-stub-cleanup";
   try {
     const node = stubNode(dir, { bare: true });

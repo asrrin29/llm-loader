@@ -1,8 +1,11 @@
-# maya-ds4.service - Project Maya engine, DeepSeek-V4.1-Flash  [DRAFT]
+# maya-ds4.service - Project Maya engine, DeepSeek-V4.1-Flash
 #
-# Deliberately the same shape as the existing strata.service, with only the
-# safety-relevant lines added. Model flags, ports, GPU selection and engine env
-# live in maya's own config JSON (as they do in strata-iq3_s.json) - not here.
+# This file is a starting point, not a working unit: the ExecStart flags below are
+# unconfirmed. Check them against `./maya.sh --help` on your host before starting
+# the unit.
+#
+# Model flags, ports, GPU selection and engine environment belong in the engine's
+# own config JSON, not in this unit.
 #
 # Install: sudo cp maya-ds4.service /etc/systemd/system/
 #          sudo systemctl daemon-reload
@@ -12,42 +15,43 @@
 [Unit]
 Description=Project Maya engine (deepseek-v4.1-flash)
 After=network.target
-# A failed load here means out-of-RAM, not bad luck. Two tries per 10 min, then
-# leave the unit failed so the loader can report it instead of thrashing 60 GB.
+# A failed load is normally out of memory rather than a transient fault. Two
+# attempts per ten minutes, then the unit stays failed so the loader can report it
+# instead of loading a large model repeatedly.
 StartLimitIntervalSec=600
 StartLimitBurst=2
 
 [Service]
 Type=simple
 User=asrrin29
-# maya.sh cds to its own directory and maya.py resolves maya-*.json + build-hip/
-# relative to cwd. Mandatory, not cosmetic.
+# maya.sh changes to its own directory, and maya.py resolves maya-*.json and
+# build-hip/ relative to the current directory. This setting is required.
 WorkingDirectory=/mnt/ollama_storage/project-maya
 
-# Refuse to start on an incomplete install. A service can never answer maya.sh's
-# first-run prompts (venv build, engine compile, "download the model?"), so it
-# would hang until TimeoutStartSec. Fail fast with a journal message instead.
-# (scripts/maya-preflight does not exist yet - it is proposed in docs/maya-as-a-service.md.)
+# Refuse to start when the install is incomplete. A service cannot answer maya.sh's
+# first-run prompts (building the venv, compiling the engine, downloading the model),
+# so it would wait until TimeoutStartSec. A preflight script fails at once and writes
+# the reason to the journal.
+# Write this script before starting the unit, or remove the line above.
 ExecStartPre=/mnt/ollama_storage/project-maya/scripts/maya-preflight
 
-# Confirm the flag spelling with `./maya.sh --help` on the host before enabling.
-# Bind loopback explicitly: Maya's default is 0.0.0.0, and 8080 is owned by a
-# foreign service on this box, so never inherit a default here.
-# TODO: replace --config/--port with the flags this build actually accepts.
+# Bind loopback explicitly. Maya's default is 0.0.0.0, and port 8080 is used by
+# another service on the host this was written for, so do not inherit either default.
+# TODO-HOST: confirm --config and --port against `./maya.sh --help`.
 ExecStart=/mnt/ollama_storage/project-maya/maya.sh --config maya-ds4-hip.json --host 127.0.0.1 --port 8125
 
-# The engine is a process tree (Strata's serve.py spawns engine children; assume
-# the same here). Take the whole cgroup down on stop.
+# The engine starts child processes, so stopping the unit must take the whole
+# control group down.
 KillMode=control-group
-# Teardown of a resident MoE is slow; the loader drains first, but give it room.
+# Releasing a large model takes time. The loader waits for running requests first,
+# and this is the allowance for the engine itself.
 TimeoutStopSec=120
 
-# Differs from strata.service on purpose. Restart=on-failure would bring this
-# engine back on its own and re-grab the RAM the loader just released for Strata
-# - the loader is the supervisor of engine lifetimes, not systemd.
+# Do not set Restart=on-failure here. The engine would start again by itself and
+# take back the memory the loader just released for the home engine. The loader
+# decides when an engine runs; systemd does not.
 Restart=no
 
 [Install]
-# Intentionally absent. An enabled engine unit starts at boot by itself and
-# defeats the loader's purpose. Strata is the one exception, because it is the
-# pinned home engine - its existing WantedBy=multi-user.target is correct.
+# Intentionally absent. An enabled unit starts at boot on its own and takes the
+# memory the loader is meant to control. Only the home engine should be enabled.

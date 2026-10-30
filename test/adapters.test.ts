@@ -49,7 +49,9 @@ function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-// The exact shapes captured live from tbr-llm02 on 2026-10-28.
+// Response shapes taken from a real Strata and a real Maya. Keep them matching
+// what the engines actually return: an adapter written against an invented shape
+// passes here and fails on the host.
 const STRATA_HEALTH_LOADED = {
   status: "ok",
   max_context: 262144,
@@ -86,7 +88,7 @@ test("a refused connection is unreachable, not an exception", async () => {
   assert.match(p.error ?? "", /ECONNREFUSED/);
 });
 
-test("strata /health works with no API key (verified on host)", async () => {
+test("strata /health works with no API key", async () => {
   const { fetchFn, calls } = fakeFetch(() => json(200, STRATA_HEALTH_LOADED));
   const a = createAdapter(STRATA, { fetchFn, apiKey: null });
   const p = await a.probe();

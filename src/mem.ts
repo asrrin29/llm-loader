@@ -1,9 +1,10 @@
 // mem.ts - the memory gate for engine swaps.
 //
-// On this host the engines pin nearly all free RAM, so a swap is only safe once
-// the previous engine's memory is genuinely back. Polling MemAvailable is the
-// only reliable signal: "the unit is inactive" can precede page-cache reclaim,
-// and a fixed sleep is either too short (load fails) or too long (user waits).
+// An engine can pin most of the free RAM on a single-GPU box, so a swap is safe
+// only after the previous engine's memory is actually back. MemAvailable is the
+// signal to poll: a unit reporting "inactive" can still precede page-cache
+// reclaim, and a fixed delay is either too short (the load fails) or too long
+// (the client waits for nothing).
 import { readFile } from "node:fs/promises";
 
 const MEMINFO = "/proc/meminfo";

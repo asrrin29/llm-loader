@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "OpenAI-compatible front door that starts and stops local inference engines on demand.",
+  "description": "OpenAI-compatible server that starts and stops local inference engines on demand.",
   "engines": {
     "node": ">=22.6"
   },

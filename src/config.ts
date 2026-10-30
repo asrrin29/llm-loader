@@ -121,11 +121,9 @@ function str(v: unknown, where: string): string {
 /**
  * Expand a leading ~ to a home directory.
  *
- * A config value is not a shell word, and Node's fs does not expand ~ - verified,
- * not assumed: readFile("~/x.log") is ENOENT on a path literally named "~", which
- * is what an engine's log looked like when someone wrote what they would have
- * typed at a prompt. Expanding it is the difference between a reasonable intent
- * working and a confusing error far from its cause.
+ * A config value is not a shell word: Node's fs resolves "~/x.log" against a
+ * directory literally named "~", so it fails with ENOENT. Expanding a leading ~
+ * lets a path written the way it would be typed at a prompt work as intended.
  *
  * Only a leading ~ or ~/ is touched. A ~ anywhere else is part of a filename and
  * stays put.
@@ -421,12 +419,10 @@ export function validateConfig(raw: unknown): LoaderConfig {
  * development case; /etc/llm-loader/loader.jsonc is the installed case that
  * deploy/README.md tells operators to create.
  *
- * The default used to be the bare relative name "loader.jsonc", which resolves
- * against whatever directory the process happens to start in. Under systemd that
- * is WorkingDirectory, so a no-argument run on an installed host fails with
- * ENOENT against a config that plainly exists in /etc. The natural workaround -
- * symlinking the config into the install tree - then gets deleted by the next
- * `rsync --delete` deploy, and the failure quietly comes back.
+ * A relative name alone is not enough. It resolves against the process's working
+ * directory, which under systemd is WorkingDirectory, so the installed path must
+ * appear in this list. Do not work around a missing config by symlinking it into
+ * the install tree: `rsync --delete` removes it at the next deploy.
  */
 export const CONFIG_CANDIDATES = ["loader.jsonc", "/etc/llm-loader/loader.jsonc"];
 

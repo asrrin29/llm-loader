@@ -1,25 +1,25 @@
-# llm-loader.service - OpenAI-compatible front door for the local inference engines.
+# llm-loader.service - OpenAI-compatible server in front of the local inference engines.
 #
 # Install to /etc/systemd/system/llm-loader.service
 # Validate with:  systemd-analyze verify /etc/systemd/system/llm-loader.service
 #
-# Design notes, because each of these lines encodes a decision made in PLAN.md:
+# Each of these settings carries a requirement, so they are recorded here:
 #
-#   * No Requires=/After= on strata.service or the maya units. The loader probes
-#     at startup and ADOPTS whatever is already resident (strata.service starts at
-#     boot; maya-glm/maya-ds4 do not). Ordering it behind an engine would make a
-#     crash loop out of a relationship that is deliberately loose.
-#   * NoNewPrivileges is deliberately NOT set. The loader is unprivileged and
-#     raises itself per-call with `sudo -n systemctl ...` (see the sudoers
-#     snippet). NoNewPrivileges=yes would make every engine start fail.
-#   * ProtectHome=read-only, not tmpfs: the loader tails the engines' own log
-#     files under /home to explain a failed start.
-#   * TimeoutStopSec is long on purpose. On stop the loader drains in-flight
-#     requests (30s grace) then stops the resident engine, and teardown of a
-#     resident MoE is slow. systemd must not SIGKILL that sequence.
-#   * KillMode stays at the default (control-group). The engines are separate
-#     systemd units, not children in this cgroup, so stopping the loader can
-#     never SIGKILL an engine mid-generation.
+#   * There is no Requires= or After= on strata.service or the Maya units. The
+#     loader checks at startup which engine is running and takes it over. Ordering
+#     it behind an engine would turn an intentional lack of ordering into a restart
+#     loop.
+#   * NoNewPrivileges is not set. The loader runs unprivileged and raises itself
+#     for each call with `sudo -n systemctl ...` (see the sudoers file). Setting
+#     NoNewPrivileges=yes would make every engine start fail.
+#   * ProtectHome=read-only rather than tmpfs, because the loader reads the
+#     engines' own log files under /home to explain a failed start.
+#   * TimeoutStopSec is long. On stop the loader waits for running requests
+#     (30s grace), then stops the running engine, and releasing a large model takes
+#     time. systemd must not send SIGKILL during that sequence.
+#   * KillMode is left at the default (control-group). The engines are separate
+#     units, not children in this control group, so stopping the loader cannot send
+#     SIGKILL to an engine in the middle of generating a response.
 
 [Unit]
 Description=llm-loader - OpenAI-compatible loader for local inference engines
@@ -27,10 +27,10 @@ Documentation=file:///opt/llm-loader/PLAN.md
 After=network-online.target
 Wants=network-online.target
 
-# A bad config is a permanent failure; restart anyway to survive transient ones
-# (port briefly held by a dying predecessor), but cap the loop so a typo does not
-# spin forever. These are [Unit] keys - systemd-analyze verify rejects them under
-# [Service] and ignores them there, which would leave the cap silently inert.
+# A bad config is a permanent failure. Restarting anyway covers the temporary
+# cases, such as a port still held by a process that is exiting. The limit stops a
+# config typo from restarting forever. StartLimitIntervalSec and StartLimitBurst
+# are [Unit] settings; in [Service] they do not apply the limit.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -44,29 +44,24 @@ Group=asrrin29
 
 WorkingDirectory=/opt/llm-loader
 # The config path is the loader's only positional argument, and it must be
-# absolute. Without it the loader falls back to a path relative to
-# WorkingDirectory, which turns "is the config missing" into a confusing error
-# pointing at a file that does exist elsewhere on the box.
+# absolute. Without it the loader looks relative to WorkingDirectory, so a missing
+# config is reported as a path that exists somewhere else on the machine.
 #
-# Do NOT call `node src/index.ts` here. The entrypoint is TypeScript, and whether
-# an interpreter can load one is a property of that build, not of its version
-# number: tbr-llm02's /usr/bin/node reports v22.22.1 and REJECTS a bare .ts file,
-# while a v22.23.3 elsewhere accepts it unflagged. Any version comparison hard-coded
-# into this unit will eventually be wrong. bin/llm-loader instead probes the
-# interpreter it is about to use, adds --experimental-strip-types only if that
-# interpreter needs it, and on one that cannot load .ts at all exits with a journal
-# line naming it rather than a cryptic ERR_UNKNOWN_FILE_EXTENSION.
+# Do not call `node src/index.ts` here. Whether an interpreter can load a .ts file
+# depends on how that build was compiled, so no version check written into this
+# unit stays correct. bin/llm-loader tests the interpreter it is about to use and
+# adds --experimental-strip-types only when that interpreter needs it.
 ExecStart=/opt/llm-loader/bin/llm-loader /etc/llm-loader/loader.jsonc --log-level info
 
 # Engine API keys live here (mode 0600, root-owned), never in the config file.
 EnvironmentFile=/etc/llm-loader/env
 
-# Pin the interpreter if the Node your shell uses is not the one systemd finds.
-# A service gets a short PATH (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
-# /sbin:/bin), so nvm/asdf installs under ~/.nvm or ~/.asdf are invisible to it and
-# `node` resolves to whatever the distro packaged. That mismatch looks like a
-# version paradox - `node -v` says 22.22 while the unit cannot load .ts. Uncomment
-# and set to the absolute path of the interpreter you actually want:
+# Pin the interpreter if the Node your shell uses is not the one the service finds.
+# A service receives a short PATH (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
+# /sbin:/bin), so nvm or asdf installs under ~/.nvm or ~/.asdf are not on it, and
+# `node` resolves to the version the distribution packaged. The result is a service
+# that cannot load .ts while `node -v` in your shell reports a newer version.
+# Uncomment and set this to the absolute path of the interpreter you want:
 # Environment=LLM_LOADER_NODE=/usr/local/bin/node
 
 SyslogIdentifier=llm-loader

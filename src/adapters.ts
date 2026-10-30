@@ -116,9 +116,10 @@ export function createAdapter(config: EngineConfig, deps: AdapterDeps): EngineAd
   async function probe(): Promise<ProbeResult> {
     let res: Response;
     try {
-      // Verified on tbr-llm02: Strata's /health needs no key and reports
-      // {status, loaded, model, max_context}. Maya's /health DOES want a key, so
-      // send one when configured; a 401 still proves the server is listening.
+      // Strata's /health needs no key and reports {status, loaded, model,
+      // max_context}. Maya's /health requires one. Send it when configured; a 401
+      // still proves the server is listening, which is what ready_when=reachable
+      // needs.
       res = await call(config.health.stateUrl, { method: "GET", headers: headers() }, probeTimeoutMs);
     } catch (err) {
       return notReachable((err as Error).message);
@@ -188,14 +189,16 @@ export function createAdapter(config: EngineConfig, deps: AdapterDeps): EngineAd
   /**
    * Read the engine's log, for context when it fails.
    *
-   * Two sources, and the default is the journal. An engine the loader starts via
-   * systemctl almost always has its output in the journal already, and asking for
-   * a path to tail there invites the whole class of failure this used to produce:
-   * a placeholder left in the config, a ~ that Node does not expand, a file the
-   * unit never writes. journalctl -u <unit> needs none of that and is already
-   * filtered to the right process. An explicit log_path is still honoured, because
-   * some engines (Strata) write a fuller log to their own file than the journal
-   * carries.
+   * With no log_path, read the journal with `journalctl -u <unit>`. An engine the
+   * loader starts through systemctl writes its output there, and the journal is
+   * already filtered to that unit. No path is involved, so a placeholder, a `~`
+   * that Node does not expand, or a file the unit never writes cannot break this
+   * path.
+   *
+   * An explicit log_path is still used. Some engines write a fuller log to their
+   * own file than the journal carries. If that file cannot be read, report the
+   * read failure and still return the journal: a wrong path is a configuration
+   * error, and the engine's reason for failing is usually in the journal.
    */
   async function tailLog(lines: number): Promise<string> {
     if (!config.logPath) return await tailJournal(lines);

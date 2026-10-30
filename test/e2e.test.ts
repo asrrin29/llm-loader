@@ -1,6 +1,6 @@
-// End-to-end tests: a real loader HTTP server in front of real (fake) engine
-// servers over real sockets. Only systemctl is faked - everything below the
-// front door is the code that will actually run on the host.
+// End-to-end tests: a real loader HTTP server in front of fake engine servers,
+// over real sockets. Only systemctl is faked. Everything below the HTTP layer is
+// the code that runs on the host.
 import assert from "node:assert/strict";
 import http from "node:http";
 import { test, after } from "node:test";
@@ -69,9 +69,9 @@ async function startFixture(
     failMayaStart?: boolean;
     failMem?: boolean;
     /**
-     * Start with strata already loaded and its unit active - the state this box
-     * actually boots into, because strata.service is enabled at boot. Adoption
-     * then runs before the port opens, exactly as in src/index.ts.
+     * Start with strata already loaded and its unit active. This is the state when
+     * the home engine's unit is enabled at boot. Adoption runs before the port
+     * opens, as in src/index.ts.
      */
     residentAtBoot?: boolean;
   } = {},
@@ -195,7 +195,7 @@ async function startFixture(
   };
 }
 
-test("cold start through the front door: request waits, engine loads, answer arrives", async () => {
+test("a request for a model that is not loaded waits, loads the engine, and is answered", async () => {
   const f = await startFixture();
   try {
     const res = await f.request("/v1/chat/completions", {
@@ -448,7 +448,7 @@ test("with api_key configured, /v1/* requires it and /health does not", async ()
     });
     assert.equal(good.status, 200);
 
-    // The control surface has to stay readable, or you cannot diagnose the 401.
+    // The loader's own endpoints must still answer, or the 401 cannot be diagnosed.
     assert.equal((await f.request("/health")).status, 200);
     assert.equal((await f.request("/loader/state")).status, 200);
   } finally {
@@ -480,9 +480,8 @@ test("a browser can open the keyed surface: Basic auth and a login challenge", a
     assert.equal(viaBasic.status, 200, `expected the dashboard via Basic, got ${viaBasic.status}`);
     assert.match(viaBasic.body, /fake engine dashboard/);
 
-    // Which field the key goes in is not knowable from a browser dialog, so all
-    // three spellings a person might try have to work. `-u key:` was a 401 until
-    // this was checked against a running server rather than assumed.
+    // A browser dialog does not indicate which field a key belongs in, so every
+    // spelling a person might try has to work.
     const b64 = (s: string) => "Basic " + Buffer.from(s).toString("base64");
     for (const spelling of ["loader-key", "user:loader-key", "loader-key:", "loader-key:x"]) {
       const r = await f.request("/", { headers: { authorization: b64(spelling) } });
@@ -500,9 +499,9 @@ test("a browser can open the keyed surface: Basic auth and a login challenge", a
 });
 
 test("/loader/status is the loader's page even while an engine is resident", async () => {
-  // The real gap: `/` is the *engine's* dashboard when one is resident, so with
-  // a home engine enabled at boot the loader's own page had no address. It only
-  // appeared while nothing was loaded - which on this host is almost never.
+  // `/` is the engine's dashboard while an engine is running. With a home engine
+  // enabled at boot, that means `/` is almost always the engine's page, so the
+  // loader's own page needs a fixed address of its own.
   const f = await startFixture();
   try {
     await f.request("/v1/chat/completions", {
@@ -596,12 +595,12 @@ test("unknown paths with nothing resident are a 404 that says so", async () => {
 });
 
 test("an engine already loaded at startup is still stopped when a swap needs it out", async () => {
-  // This is the state on tbr-llm02: strata.service is enabled at boot, so the
-  // loader starts with a model already resident. Adoption used to only *report*
-  // that, leaving scheduler.resident = null. acquire() then read "nothing
-  // resident", skipped stopEngine - and with it the memory floor, which is
-  // checked inside stopEngine - and started a second engine beside the first.
-  // The second could not allocate and exited: "unit exited before becoming
+  // When the home engine's unit is enabled at boot, the loader starts with a model
+  // already loaded. Adoption must record it as resident, not only report it.
+  // If resident stays null, acquire() reads "nothing running", skips stopEngine and
+  // with it the memory floor check that lives inside stopEngine, and starts a second
+  // engine beside the first. The second cannot allocate and exits: "unit exited
+  // before becoming
   // ready (state=failed/failed)". The symptom pointed at the new engine; the
   // cause was the one that was never stopped.
   const f = await startFixture({ residentAtBoot: true });

@@ -1,19 +1,22 @@
-# llm-engine@.service — Project Maya engine template  [SUPERSEDED - keep for reference]
+# llm-engine@.service - Project Maya engine, templated form. Not installed.
 #
-# Prefer deploy/systemd/maya-ds4.service: the existing strata.service shows that
-# these engines keep exe/args/port/env in their own config JSON, so a concrete
-# per-engine unit needs none of the placeholder machinery below. This template is
-# the alternative only if you would rather parameterise units by instance name.
+# Use a concrete unit per engine instead, in the shape of
+# deploy/systemd/maya-ds4.service. These engines keep their executable, arguments,
+# port and environment in their own config JSON, so a per-engine unit needs none of
+# the placeholder handling below. This file is the alternative only if you want one
+# unit file parameterised by instance name.
 #
 # One unit per Maya instance: start as llm-engine@maya-ds4, llm-engine@maya-glm.
 # The instance name (%i) is the loader's engine name and selects the per-instance
 # env file; no model-specific facts live in this file.
 #
-# Install per topology (decision T17 still open):
-#   A user   (recommended): cp to ~/.config/systemd/user/llm-engine@.service
-#                           then: systemctl --user start llm-engine@maya-ds4
-#   B system: cp to /etc/systemd/system/llm-engine@.service, uncomment User=,
-#           then: systemctl start llm-engine@maya-ds4
+# Two ways to install it:
+#   A user unit: cp to ~/.config/systemd/user/llm-engine@.service
+#                then: systemctl --user start llm-engine@maya-ds4
+#   B system unit: cp to /etc/systemd/system/llm-engine@.service, uncomment User=,
+#                then: systemctl start llm-engine@maya-ds4
+# This project uses B, so that the engines run as the same account the other engine
+# units already run as.
 #
 # After any edit: systemctl [--user] daemon-reload
 # Verify without starting: systemd-analyze [--user] verify llm-engine@.service
@@ -42,7 +45,8 @@ Type=simple
 # maya.sh cds to its own directory and maya.py resolves maya-*.json and
 # build-hip/ relative to cwd. This line is mandatory, not cosmetic.
 # (systemd has no trailing comments - keep every comment on its own line.)
-# Observed on tbr-llm02: /mnt/ollama_storage/project-maya
+# For example, on the host this project was written for:
+#   /mnt/ollama_storage/project-maya
 WorkingDirectory=<MAYA_DIR>
 
 # Refuse to start when setup is incomplete. A service can never answer maya.sh's
@@ -61,7 +65,7 @@ EnvironmentFile=-<ENV_DIR>/engines/%i.env
 # --------------------------------------------------------------------------
 # ExecStart - two variants, keep exactly one. Flag spellings are UNCONFIRMED on
 # this build: verify with `python maya.py --help` on the host before enabling.
-# Never add a browser-open flag (Strata's --open lesson): there is no browser.
+# Do not add a flag that opens a browser. A service has no browser session to open.
 #
 # Variant 1 (recommended): let maya.sh locate and self-repair the venv.
 ExecStart=<MAYA_DIR>/maya.sh --config ${MAYA_CONFIG} --host 127.0.0.1 --port ${MAYA_PORT}
@@ -72,7 +76,7 @@ ExecStart=<MAYA_DIR>/maya.sh --config ${MAYA_CONFIG} --host 127.0.0.1 --port ${M
 # --------------------------------------------------------------------------
 # ${VAR} (braced) expands as a single argument; $VAR would word-split. Keep the
 # braces. Values the env file MUST define:
-#   MAYA_CONFIG = <MAYA_DIR>/maya-ds4-hip.json        (observed on tbr-llm02)
+#   MAYA_CONFIG = <MAYA_DIR>/maya-ds4-hip.json
 #   MAYA_PORT   = 8125 | 8126                         (NOT 8080: foreign service owns it)
 # Values the env file SHOULD define (names to confirm against Maya docs/build):
 #   the engine API key (loader reads the same value from its own env), and any
@@ -80,8 +84,8 @@ ExecStart=<MAYA_DIR>/maya.sh --config ${MAYA_CONFIG} --host 127.0.0.1 --port ${M
 #   HIP_VISIBLE_DEVICES. Do not set them here; keep them out of the unit.
 
 # --- shutdown ----------------------------------------------------------------
-# Strata lesson: the engine is a process tree. Take the whole cgroup down;
-# "the main process exited" must not leave a child holding the GPUs.
+# The engine starts child processes. Stopping the unit must take the whole control
+# group down, so a child cannot keep the GPUs allocated after the main process exits.
 KillMode=control-group
 # The loader drains in-flight requests before stopping, but teardown of a resident
 # MoE takes time - give it 120 s before SIGKILL.

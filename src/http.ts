@@ -1,4 +1,4 @@
-// http.ts - the front door: routing, auth, error mapping.
+// http.ts - request handling: routing, authentication, error responses.
 //
 // Routing table (PLAN.md 5b):
 //   /v1/* except /v1/models        -> the engine that owns the requested model
@@ -46,14 +46,13 @@ function timingSafeEqualStr(a: string, b: string): boolean {
  * a browser at all. Basic is no weaker than Bearer here: both send the key in
  * cleartext over plain HTTP, and the deployment is loopback by default.
  *
- * Which half of the credential is the key? A browser always sends `user:pass`,
- * and the dialog gives no hint which half this key belongs in, so BOTH halves
- * are offered as candidates. Observed on a running server rather than assumed:
- * taking only the part after the colon made `-u key:` a 401 while `-u :key`
- * worked, and preferring the password half made `-u key:junk` a 401 too.
+ * A browser sends `user:pass`, and its dialog gives no hint which half a bare
+ * API key belongs in. Both halves are returned as candidates, so a key entered
+ * in either field works. Choosing one half fails: reading only the part after the
+ * colon rejects `user:`, and preferring the second half rejects `user:junk`.
  *
- * Returning every candidate rather than guessing one also keeps the choice out
- * of this function: the caller compares each against the configured keys.
+ * Returning candidates rather than deciding here also keeps this function free of
+ * the configured keys; the caller compares each candidate against them.
  */
 function basicCandidates(headerValue: string): string[] {
   const encoded = headerValue.slice(6).trim();
@@ -70,10 +69,9 @@ function basicCandidates(headerValue: string): string[] {
 }
 
 /**
- * Both challenges in one field-line is valid HTTP (RFC 9110 permits a
- * comma-separated list of auth-schemes), and Node joins an array header to this
- * same form - verified locally rather than assumed. Bearer keeps API clients
- * pointed at the scheme this service is designed around; Basic is what makes a
+ * One WWW-Authenticate field-line may list several schemes (RFC 9110 permits a
+ * comma-separated list), so both challenges are sent together. Bearer keeps API
+ * clients on the scheme this service is designed around; Basic is what makes a
  * browser open a login box.
  */
 const AUTH_CHALLENGE = 'Basic realm="llm-loader", Bearer';
@@ -117,7 +115,7 @@ function errorBody(message: string, type = "loader_error"): unknown {
 
 /**
  * Map a scheduler failure to an OpenAI-shaped error. The status and Retry-After
- * matter: a cold engine is a 503 the client should retry, while a bad model name
+ * matter: an engine that is not loaded is a 503 the client should retry, while a bad model name
  * is a 400 it should never retry.
  */
 function respondError(res: ServerResponse, err: unknown, requestId: string): void {
@@ -150,7 +148,7 @@ function rewriteModelBody(body: unknown, upstreamModel: string): string {
 
 /**
  * /v1/models with a non-standard `state` field so a client can see which models
- * are cold before paying for a swap. Standard fields stay standard.
+ * are not loaded before paying for a switch. Standard fields stay standard.
  */
 function renderModels(scheduler: Scheduler): unknown {
   const status = scheduler.status();
@@ -201,7 +199,7 @@ async function handleChatCompletion(
   const target = upstreamUrl(handle.config.baseUrl, path);
   const upstreamBody = rewriteModelBody(body, model.upstreamModel);
 
-  // Keepalive: while the loader holds the request for a cold load, emit SSE
+  // Keepalive: while the loader holds the request for a model that is loading, emit SSE
   // comments so intermediaries do not time out. fetch() cannot send 102, so this
   // is the portable version of the same idea.
   let keepalive: NodeJS.Timeout | undefined;
@@ -276,7 +274,7 @@ export async function handleRequest(
   const isLoaderOwned =
     path === "/v1/models" || path === "/health" || path.startsWith("/loader/") || path === "/favicon.ico";
 
-  // The loader's own control surface needs no key; /loader/* is where you find
+  // The loader's own endpoints need no key; /loader/* is where you find
   // out why something is refusing to load, so gating it would defeat the point.
   if (!isLoaderOwned) {
     const auth = authorize(req, deps.config);
