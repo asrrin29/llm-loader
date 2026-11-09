@@ -1,11 +1,12 @@
 // status-page.ts - the loader's own page, served at /loader/status, and at /
 // when no engine is resident.
 //
-// Design note: this is an instrument panel, not a marketing page. The thing that
-// actually governs this machine is RAM, so the page leads with the memory rail
-// and the engine bays rather than with a summary of itself. Hatched fill means
-// "occupied", the way an engineering drawing marks a filled section.
+// Design note: this is an instrument panel, not a marketing page. The things that
+// actually govern this machine are its two memory pools, so the page leads with
+// them and the engine bays rather than with a summary of itself. Hatched fill
+// means "occupied", the way an engineering drawing marks a filled section.
 import type { Scheduler } from "./scheduler.ts";
+import type { GpuMemory, MemSnapshot } from "./mem.ts";
 
 interface EventEntry {
   at: number;
@@ -128,7 +129,53 @@ function eventLog(events: EventEntry[]): string {
     .join("")}</ol>`;
 }
 
-export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvailableMb: number | null = null): string {
+/**
+ * One bar. `usedMb` of `totalMb` is filled, because a bar that fills as pressure
+ * rises answers the question being asked: is there room for the next model.
+ *
+ * `tone` reuses the page's existing colour meanings: amber is the state already
+ * used for "this machine is held", teal for the state that is free to use. The
+ * two pools need telling apart at a glance, and colour does that without a legend.
+ *
+ * A figure that is missing produces no bar. A bar drawn from a wrong denominator
+ * reads as a measurement.
+ */
+function rail(label: string, usedMb: number, totalMb: number, tone: "gpu" | "system"): string {
+  const pct = totalMb > 0 ? Math.min(100, (usedMb / totalMb) * 100) : 0;
+  const gb = (mb: number) => (mb / 1024).toFixed(1);
+  const reading = `${gb(usedMb)} of ${gb(totalMb)} GB used`;
+  // The bar is the only place the proportion appears, so it carries its own text
+  // equivalent rather than relying on the fill and its colour.
+  return `<div class="rail">
+    <div class="rail-label"><span>${escapeHtml(label)}</span>
+      <span class="mono">${reading}</span></div>
+    <div class="rail-track" role="img" aria-label="${escapeHtml(label)}: ${reading}">
+      <div class="rail-fill rail-${tone}" style="width:${pct.toFixed(1)}%"></div></div>
+  </div>`;
+}
+
+function memorySection(system: MemSnapshot | null, gpu: GpuMemory | null): string {
+  const rails: string[] = [];
+  // GPU first: on this machine VRAM is what a model is short of, and it is the
+  // figure that explains a failed load when system memory looks comfortable.
+  if (gpu) {
+    const named = gpu.cards.length > 1 ? `GPU memory (${gpu.cards.length} cards)` : "GPU memory";
+    rails.push(rail(named, gpu.usedMb, gpu.totalMb, "gpu"));
+  }
+  if (system) {
+    rails.push(rail("System memory", system.totalMb - system.availableMb, system.totalMb, "system"));
+  }
+  if (rails.length === 0) return "";
+  return `<h2>Memory</h2>
+  <div class="rails">${rails.join("\n  ")}</div>`;
+}
+
+export function statusPage(
+  scheduler: Scheduler,
+  events: EventEntry[],
+  system: MemSnapshot | null = null,
+  gpu: GpuMemory | null = null,
+): string {
   const status = scheduler.status();
   const residentName = status.resident;
 
@@ -147,13 +194,9 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
       ? `Nothing is loaded. ${escapeHtml(status.homeEngine ?? "The home engine")} is stopped because you stopped it, and it stays stopped until you start it or a model on it is requested.`
       : "A request for any model below starts its engine. A large model takes minutes to load.";
 
-  const memBlock =
-    memAvailableMb === null
-      ? ""
-      : `<div class="rail" role="img" aria-label="Available memory ${memAvailableMb} MB">
-           <div class="rail-label"><span>Memory available</span><span class="mono">${(memAvailableMb / 1024).toFixed(1)} GB free</span></div>
-           <div class="rail-track"><div class="rail-fill" style="width:${Math.min(100, (memAvailableMb / 65536) * 100)}%"></div></div>
-         </div>`;
+  // Both bars fill with use. The old bar filled with free space against a
+  // hardcoded 64 GB, which read as a measurement on any other machine.
+  const memoryBlock = memorySection(system, gpu);
 
   return `<!doctype html>
 <html lang="en">
@@ -211,11 +254,13 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
   .chip-failed{color:var(--red);border-color:var(--red)}
   .chip-home{color:var(--teal);border-color:var(--teal)}
 
-  .rail{margin-top:1.25rem}
+  .rails{display:grid;gap:1rem}
   .rail-label{display:flex;justify-content:space-between;font-family:var(--mono);
               font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
   .rail-track{height:10px;border:1px solid var(--rule);background:var(--raise);margin-top:.35rem}
-  .rail-fill{height:100%;background:repeating-linear-gradient(90deg,var(--teal) 0 3px,transparent 3px 6px)}
+  .rail-fill{height:100%}
+  .rail-gpu{background:repeating-linear-gradient(135deg,var(--amber) 0 9px,transparent 9px 11px)}
+  .rail-system{background:repeating-linear-gradient(90deg,var(--teal) 0 3px,transparent 3px 6px)}
 
   table{width:100%;border-collapse:collapse;font-size:.9rem}
   th{text-align:left;font-family:var(--mono);font-size:.68rem;letter-spacing:.14em;text-transform:uppercase;
@@ -256,7 +301,7 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
 
   <h2>Engine bays</h2>
   <div class="bays">${bayBoard(scheduler)}</div>
-  ${memBlock}
+  ${memoryBlock}
   <div class="actions">
     <button class="btn btn-danger" id="evict">Release the engine</button>
     <button class="btn" id="reload">Refresh</button>

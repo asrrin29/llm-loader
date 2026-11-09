@@ -54,10 +54,10 @@ llm-loader removes the manual step:
 These endpoints need no API key. They are how you find out why something is not loading,
 so requiring a key would hide the answer:
 
-- `GET /loader/status` — the status page: which engine is running, available memory, the
-  model list, and recent start and stop decisions
+- `GET /loader/status` — the status page: which engine is running, GPU and system
+  memory, the model list, and recent start and stop decisions
 - `GET /loader/state` — the same information as JSON, including each engine's memory
-  floor and the current `MemAvailable` value it is compared against
+  floor, the current `MemAvailable` value it is compared against, and GPU memory use
 - `GET /loader/events` — recent start, stop, and refuse decisions
 - `POST /loader/switch` — switch to a named engine
 - `POST /loader/evict` — stop a guest and free its memory
@@ -80,19 +80,35 @@ own page. It changes with the loaded engine, and it requires a key. Use `/loader
 
 ## Controls on the page you are looking at
 
-While an engine is running, llm-loader adds two buttons to that engine's own web page:
-**Unload model** and **Stop engine**. The status page carries the same controls, plus
-**Start engine** for an engine that is not running.
+While an engine is running, llm-loader adds three buttons to that engine's own web page:
+**Unload model**, **Stop engine**, and **Loader status**, which opens the loader's page.
+The status page carries the same controls, plus **Start engine** for an engine that is not
+running.
 
 The buttons are HTML forms. They carry no script and no style, so an engine's own
-Content-Security-Policy does not block them. A page is only edited when it is HTML, is
-not compressed, and is small enough to hold in memory; anything else is passed through
-unchanged. A page with no closing body tag is left alone.
+Content-Security-Policy does not block them. The third is a GET form rather than a link,
+so it looks like the other two without bringing a stylesheet with it. A page is only
+edited when it is HTML, is not compressed, and is small enough to hold in memory; anything
+else is passed through unchanged. A page with no closing body tag is left alone.
 
 Unloading and stopping are different. Unload asks the engine to release the model and
 keeps the process running, so loading it again does not pay for startup. Stop takes the
 unit down. Only an engine configured with an `unload_path` is offered an unload button.
 Neither action is taken while a request is in flight.
+
+## Memory
+
+The status page shows two bars: GPU memory and system memory. Both fill with use, against
+the totals that host actually has.
+
+GPU memory is read from the `amdgpu` driver's own files under `/sys/class/drm`, so it needs
+no extra software and no elevation. Cards that report no VRAM are skipped, which is correct for
+an integrated GPU. If nothing reports VRAM, the bar is absent rather than showing zero.
+
+System memory is read from `/proc/meminfo`. The figure the loader compares against before
+starting an engine is `MemAvailable`, and that is a system-memory figure only: the loader
+never compares a model's VRAM need with anything. The GPU bar is there to explain a failed
+load, not to gate one.
 
 ## Changing engines on the host
 

@@ -11,7 +11,7 @@ import { Scheduler } from "../src/scheduler.ts";
 import { createAdapter } from "../src/adapters.ts";
 import type { Systemctl } from "../src/systemd.ts";
 import type { LoaderConfig } from "../src/config.ts";
-import type { MemReader } from "../src/mem.ts";
+import type { MemReader, MemoryProbes } from "../src/mem.ts";
 import { FakeEngine, rawWsProbe } from "./fake-engine.ts";
 
 const STRATA_KEY = "strata-test-key";
@@ -92,7 +92,8 @@ interface Fixture {
   strata: FakeEngine;
   maya: FakeEngine;
   units: { strata: FakeUnit; maya: FakeUnit };
-  mem: { current: number };
+  mem: { current: number; total: number };
+  gpu: { usedMb: number; totalMb: number; cards: string[] };
 }
 
 async function startFixture(
@@ -100,6 +101,8 @@ async function startFixture(
     apiKey?: string | null;
     failMayaStart?: boolean;
     failMem?: boolean;
+    /** Simulates a host with no readable GPU: the system bar must still appear. */
+    noGpu?: boolean;
     /**
      * Start with strata already loaded and its unit active. This is the state when
      * the home engine's unit is enabled at boot. Adoption runs before the port
@@ -159,11 +162,24 @@ async function startFixture(
     aliases: { qwen: "qwen-test" },
   };
 
-  const mem = { current: 60_000 };
+  // `total` is only used by the status page. `current` stays at the figure the
+  // other tests rely on, so the bar reads 1.4 of 60.0 GB used.
+  const mem = { current: 60_000, total: 61_440 };
+  const gpu = { usedMb: 2_048, totalMb: 24_576, cards: ["card0"] };
   const memReader: MemReader = {
     availableMb: async () => {
       if (opts.failMem) throw new Error("cannot read /proc/meminfo");
       return mem.current;
+    },
+  };
+  const memoryProbes: MemoryProbes = {
+    system: async () => {
+      if (opts.failMem) throw new Error("cannot read /proc/meminfo");
+      return { availableMb: mem.current, totalMb: mem.total };
+    },
+    gpu: async () => {
+      if (opts.noGpu) throw new Error("no /sys/class/drm");
+      return gpu;
     },
   };
   const units = {
@@ -188,9 +204,9 @@ async function startFixture(
   });
 
   const events: Array<{ at: number; level: string; message: string }> = [];
-  // mem is passed to the handler too: /loader/status draws the same memory rail
-  // the scheduler is deciding on, and the fixture controls that number.
-  const deps = { config, scheduler, events, mem: memReader };
+  // Both are passed to the handler: /loader/status draws the same figures the
+  // scheduler is deciding on, plus VRAM, and the fixture controls each.
+  const deps = { config, scheduler, events, mem: memReader, memory: memoryProbes };
   const server = http.createServer((req, res) => void handleRequest(req, res, deps));
   server.on("upgrade", (req, socket, head) => handleUpgrade(req, socket, head, deps));
   // Same reason as FakeEngine.stop: the fixture's own fetch() sockets are
@@ -250,6 +266,7 @@ async function startFixture(
     maya,
     units,
     mem,
+    gpu,
     close: async () => {
       server.closeIdleConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -585,9 +602,12 @@ test("/loader/status is the loader's page even while an engine is resident", asy
     assert.match(loaderPage.body, /strata is holding the hardware/);
     assert.match(loaderPage.body, /Engine bays/);
 
-    // The memory rail uses the fixture's own controlled figure (60_000 MB).
-    assert.match(loaderPage.body, /Memory available/);
-    assert.match(loaderPage.body, /58\.6 GB free/);
+    // The memory bars use the fixture's own controlled figures. Both pools fill
+    // with use, against that host's real totals rather than an assumed size.
+    assert.match(loaderPage.body, /System memory/);
+    assert.match(loaderPage.body, /1\.4 of 60\.0 GB used/);
+    assert.match(loaderPage.body, /GPU memory/);
+    assert.match(loaderPage.body, /2\.0 of 24\.0 GB used/);
 
     // And the two surfaces link to each other, since neither can be guessed.
     assert.match(loaderPage.body, /href="\/"/);
@@ -611,7 +631,8 @@ test("/loader/status needs no key, and still renders when the memory probe fails
     const page = await broken.request("/loader/status");
     assert.equal(page.status, 200, "a failed memory probe must not fail the page");
     assert.match(page.body, /Engine bays/, "the rest of the page must still render");
-    assert.doesNotMatch(page.body, /Memory available/, "the rail is omitted, not drawn with a bad number");
+    assert.doesNotMatch(page.body, /System memory/, "the bar is omitted, not drawn with a bad number");
+    assert.match(page.body, /GPU memory/, "one unreadable file does not hide the other pool");
   } finally {
     await broken.close();
   }
@@ -993,6 +1014,45 @@ test("a start made on the host is taken over", async () => {
     assert.match(changes[0].message, /reports a loaded model that the loader did not load/);
     assert.equal(f.scheduler.status().resident, "strata");
     assert.equal(f.scheduler.status().homeStopRequested, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test("the injected block also leads to the loader's own page", async () => {
+  // The engine's page says nothing about which engine is loaded or what the loader
+  // will do next, so the operator needs a way to get there from where they are.
+  const f = await startFixture();
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen", messages: [{ role: "user", content: "x" }] }),
+    });
+    const page = await f.request("/");
+    assert.equal(page.status, 200);
+    const forms = page.body.match(/<form method="get" action="\/loader\/status">/g) ?? [];
+    assert.equal(forms.length, 1, "exactly one link to the loader page");
+    // A GET form, so it renders as a button like the other two without the block
+    // needing any style of its own.
+    assert.match(page.body, /<form method="get" action="\/loader\/status"><button[^>]*>Loader status<\/button>/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("the GPU bar is omitted on a host with no readable GPU, and the system bar is not", async () => {
+  const f = await startFixture({ noGpu: true });
+  try {
+    const page = await f.request("/loader/status");
+    assert.equal(page.status, 200, "a missing GPU figure must not fail the page");
+    assert.match(page.body, /System memory/, "the pool that is readable is still shown");
+    assert.doesNotMatch(page.body, /GPU memory/, "no bar is drawn for a pool that was not measured");
+
+    const state = JSON.parse((await f.request("/loader/state")).body);
+    assert.equal(state.memory.gpu, null);
+    assert.equal(state.memory.system.totalMb, f.mem.total);
+    assert.equal(state.memory.availableMb, f.mem.current, "the documented field is unchanged");
   } finally {
     await f.close();
   }

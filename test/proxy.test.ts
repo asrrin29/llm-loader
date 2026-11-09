@@ -41,6 +41,9 @@ test("the controls are plain forms", () => {
   assert.ok(!html.includes("style="), "no inline style");
   assert.match(html, /<form method="post" action="\/loader\/unload">/);
   assert.match(html, /<form method="post" action="\/loader\/stop">/);
+  // The third control reaches the loader's own page. A GET form, so it renders as
+  // a button like the others without carrying any style of its own.
+  assert.match(html, /<form method="get" action="\/loader\/status">/);
 });
 
 test("an engine that cannot unload its model is not offered an unload button", () => {

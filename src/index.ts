@@ -110,9 +110,10 @@ async function main(): Promise<void> {
   warnOnAdapterGaps([...scheduler.engines.values()].map((e) => e.adapter));
 
   const events: RequestDeps["events"] = [];
-  // Passed to the status page so it can show the same number the scheduler is
-  // deciding on. Optional at the type level; here it always exists.
-  const deps: RequestDeps = { config, scheduler, events, mem };
+  // `mem` answers the gate's question: is there enough free RAM to start. `memory`
+  // answers the page's question: what is in use now. It is the same reader, so the
+  // two can never disagree. Both are optional at the type level; here they exist.
+  const deps: RequestDeps = { config, scheduler, events, mem, memory: mem };
 
   const server = http.createServer((req, res) => {
     void handleRequest(req, res, deps).catch((err) => {

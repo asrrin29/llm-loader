@@ -92,9 +92,13 @@ export function controlForms(supportsUnload: boolean): string {
   const unload = supportsUnload
     ? '<form method="post" action="/loader/unload"><button type="submit">Unload model</button></form>'
     : "";
+  // The third control opens the loader's own page. It is a GET form rather than a
+  // link so it looks like the other two: the block carries no stylesheet, because
+  // an engine's Content-Security-Policy can refuse inline styles.
   return `
 <div id="llm-loader-controls">${unload}
 <form method="post" action="/loader/stop"><button type="submit">Stop engine</button></form>
+<form method="get" action="/loader/status"><button type="submit">Loader status</button></form>
 </div>`;
 }
 

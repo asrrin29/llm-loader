@@ -368,6 +368,19 @@ whether a switch may start:
 curl -s localhost:8123/loader/state | jq '{resident, memory, engines: [.engines[] | {name, state, memoryFloorMb}]}'
 ```
 
+`memory.system` is the pair the system bar is drawn from, and `memory.availableMb` is the
+value `policy.required_mem_mb` is compared against. `memory.gpu` is VRAM, reported for the
+operator and never used in that comparison. It is `null` on a host whose cards expose no
+VRAM files. To see the same figures from the driver directly, which needs no elevation:
+
+```sh
+cat /sys/class/drm/card0/device/mem_info_vram_used
+cat /sys/class/drm/card0/device/mem_info_vram_total
+```
+
+Those two numbers, in bytes, are what the GPU bar shows. A card with no such files is
+skipped, so an integrated GPU does not add a zero to the total.
+
 At the unit level, which needs no elevation:
 
 ```sh
@@ -386,8 +399,9 @@ systemctl reset-failed maya-glm.service maya-ds4.service
 `http://<host>:8123/` serves the dashboard of the engine that is running. Which dashboard
 appears depends on which engine holds the GPUs. That is intended.
 
-llm-loader's own page is `http://<host>:8123/loader/status`: which engine is running,
-available memory, the model list, and the decisions behind recent starts and stops. It has
+llm-loader's own page is `http://<host>:8123/loader/status`: which engine is running, GPU
+and system memory in use, the model list, and the decisions behind recent starts and stops.
+It has
 a fixed address because `/` does not. When an engine is running, `/` belongs to that engine.
 `/loader/*` needs no API key.
 

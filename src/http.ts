@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
 import type { LoaderConfig } from "./config.ts";
+import type { GpuMemory, MemoryProbes, MemSnapshot } from "./mem.ts";
 import { Scheduler, LoaderError, UnknownModelError } from "./scheduler.ts";
 import {
   proxyHttp,
@@ -31,6 +32,13 @@ export interface RequestDeps {
    * is omitted rather than the request failing.
    */
   mem?: { availableMb(): Promise<number> };
+  /**
+   * System and GPU memory, for the bars on the status page and the figures in
+   * /loader/state. Separate from `mem`, which is the swap gate's reader: the gate
+   * only needs MemAvailable, and a display probe must not be mistaken for input to
+   * that decision. Optional, so a host without /proc still gets a page.
+   */
+  memory?: MemoryProbes;
   /** Recent lifecycle decisions, newest first, for /loader/events. */
   events: Array<{ at: number; level: string; message: string; fields?: Record<string, unknown> }>;
 }
@@ -138,6 +146,27 @@ function respondError(res: ServerResponse, err: unknown, requestId: string): voi
   }
   warn("unhandled request error", { error: (err as Error).message, stack: (err as Error).stack, request_id: requestId });
   json(res, 500, errorBody(`internal loader error: ${(err as Error).message}`));
+}
+
+/**
+ * Read both memory pools for display. Each figure is reported on its own: a host
+ * with no readable GPU still gets a system bar, and a host that cannot read
+ * /proc still gets a GPU bar. A page that fails because one file was unreadable is
+ * worse than a page missing one bar.
+ */
+async function readMemory(deps: RequestDeps): Promise<{ system: MemSnapshot | null; gpu: GpuMemory | null }> {
+  if (!deps.memory) return { system: null, gpu: null };
+  const [sysRes, gpuRes] = await Promise.allSettled([deps.memory.system(), deps.memory.gpu()]);
+  if (sysRes.status === "rejected") {
+    warn("memory probe failed", { probe: "system", error: (sysRes.reason as Error).message });
+  }
+  if (gpuRes.status === "rejected") {
+    warn("memory probe failed", { probe: "gpu", error: (gpuRes.reason as Error).message });
+  }
+  return {
+    system: sysRes.status === "fulfilled" ? sysRes.value : null,
+    gpu: gpuRes.status === "fulfilled" ? gpuRes.value : null,
+  };
 }
 
 /**
@@ -407,13 +436,14 @@ export async function handleRequest(
       // measured against. Reading memory cannot make the status endpoint fail:
       // a status page that 500s because /proc/meminfo was unreadable is worse
       // than one missing a number.
-      let availableMb: number | null = null;
-      try {
-        availableMb = (await deps.mem?.availableMb()) ?? null;
-      } catch (err) {
-        debug("state: memory probe failed", { error: (err as Error).message });
-      }
-      json(res, 200, { ...deps.scheduler.status(), memory: { availableMb } });
+      const { system, gpu } = await readMemory(deps);
+      // `availableMb` stays at the top level next to the fuller `system` object.
+      // It is the figure the docs and existing scripts read, and renaming it would
+      // break them for no gain.
+      json(res, 200, {
+        ...deps.scheduler.status(),
+        memory: { availableMb: system?.availableMb ?? null, system, gpu },
+      });
       return;
     }
 
@@ -430,15 +460,8 @@ export async function handleRequest(
       // prefix it is also unauthenticated, like the rest of the diagnostic
       // surface (see the note above the auth gate), which is what makes it
       // reachable from a browser with no key at all.
-      let memAvailableMb: number | null = null;
-      try {
-        memAvailableMb = (await deps.mem?.availableMb()) ?? null;
-      } catch (err) {
-        // A status page that 500s because it could not read /proc/meminfo is
-        // worse than one missing a bar. Log it, serve the page.
-        warn("status page: memory probe failed", { error: (err as Error).message });
-      }
-      const html = statusPage(deps.scheduler, deps.events, memAvailableMb);
+      const { system, gpu } = await readMemory(deps);
+      const html = statusPage(deps.scheduler, deps.events, system, gpu);
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": Buffer.byteLength(html) });
       res.end(html);
       return;
@@ -503,7 +526,10 @@ export async function handleRequest(
     }
 
     if (path === "/" || req.headers.accept?.includes("text/html")) {
-      const html = statusPage(deps.scheduler, deps.events);
+      // The same page as /loader/status, reached at `/` because nothing is
+      // resident to take that address.
+      const { system, gpu } = await readMemory(deps);
+      const html = statusPage(deps.scheduler, deps.events, system, gpu);
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": Buffer.byteLength(html) });
       res.end(html);
       return;
