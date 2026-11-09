@@ -21,7 +21,7 @@ contradicts the tree or the running service, trust the tree and correct the line
 Test counts are deliberately not written here: they went stale the day they were recorded.
 
 ## Next Best Action
-- redeploy, then: systemctl stop strata.service and expect one 'stopped outside the loader' line within 30s; press Unload/Stop on the engine dashboard and on /loader/status; start the home engine again from the page
+- redeploy and open /loader/status: expect a GPU memory bar and a System memory bar with this host's real totals, and a Loader status button on the engine dashboard
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to

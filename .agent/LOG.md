@@ -245,3 +245,9 @@
     M  loader.example.jsonc
     M  src/http.ts
     M  src/index.ts
+
+## 2026-11-09T21:09:54Z
+
+- action: status page shows both memory pools. GPU memory read from /sys/class/drm/card*/device/mem_info_vram_{used,total} (amdgpu driver, no rocm-smi, no dependency, unelevated); cards with no VRAM files are skipped, no GPU bar when nothing reports VRAM. System memory bar now uses MemTotal instead of the previous hardcoded 64 GB divisor, and both bars fill with use. /loader/state adds memory.system and memory.gpu while keeping memory.availableMb. The injected dashboard block gains a third control, Loader status, as a GET form so it needs no style. Kept the swap gate's MemReader contract unchanged: a separate MemoryProbes interface answers display questions so a display probe cannot be mistaken for input to the load decision. Verified the reader against a real amdgpu card0 in this environment. 181 tests pass.
+- next: redeploy and open /loader/status: expect a GPU memory bar and a System memory bar with this host's real totals, and a Loader status button on the engine dashboard
+     M .agent/LOG.md
