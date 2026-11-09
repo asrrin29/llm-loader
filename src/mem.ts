@@ -14,6 +14,8 @@
 // different ways.
 import { readdir, readFile } from "node:fs/promises";
 
+import { defaultExec, type ExecFn } from "./systemd.ts";
+
 const MEMINFO = "/proc/meminfo";
 const DRM_ROOT = "/sys/class/drm";
 
@@ -52,15 +54,19 @@ export function parseMemTotalsMb(meminfo: string): MemSnapshot {
 }
 
 /**
- * GPU memory, in MB, summed over the cards that report it.
+ * GPU memory from the amdgpu driver, in MB, summed over the cards that report it.
  *
- * The `amdgpu` driver exposes VRAM through sysfs, which needs no extra software
- * and no elevation. `rocm-smi` is not called: it is not guaranteed to be
- * installed, and it would add a process and an output format to parse for a
- * number that is already in a file.
+ * The driver exposes VRAM through sysfs, which needs no extra software and no
+ * elevation. `rocm-smi` is not called: it is not guaranteed to be installed, and
+ * it would add a process and an output format to parse for a number that is
+ * already in a file.
  *
  * Cards that report no total are skipped. A device with 0 bytes of VRAM, or one
  * whose files are unreadable, contributes nothing rather than making a 0/0 bar.
+ *
+ * This covers AMD only. The NVIDIA proprietary driver writes no `mem_info_vram_*`
+ * file and registers no hwmon device, so an NVIDIA host finds nothing here and
+ * falls through to `readNvidiaMemoryMb`.
  */
 export interface GpuMemory {
   usedMb: number;
@@ -69,7 +75,7 @@ export interface GpuMemory {
   cards: string[];
 }
 
-export async function readGpuMemoryMb(root: string = DRM_ROOT): Promise<GpuMemory | null> {
+export async function readAmdMemoryMb(root: string = DRM_ROOT): Promise<GpuMemory | null> {
   let entries: string[];
   try {
     entries = await readdir(root);
@@ -111,6 +117,65 @@ async function readNumber(path: string): Promise<number | null> {
 }
 
 /**
+ * GPU memory on an NVIDIA host, in MB, from `nvidia-smi --query-gpu`.
+ *
+ * The proprietary driver offers no sysfs equivalent, so this is the only route
+ * that needs no extra dependency. The query asks for plain numbers
+ * (`nounits`) so the output is two integers per line rather than strings with a
+ * unit appended.
+ *
+ * A host without the tool fails as "no GPU figure", not as an error: an AMD box
+ * does not have it, and a missing bar is better than a page that cannot render.
+ */
+export async function readNvidiaMemoryMb(exec: ExecFn = defaultExec): Promise<GpuMemory | null> {
+  let res;
+  try {
+    res = await exec(
+      "nvidia-smi",
+      ["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+      5_000,
+    );
+  } catch {
+    return null;
+  }
+  if (res.code !== 0) return null;
+
+  let usedMb = 0;
+  let totalMb = 0;
+  const cards: string[] = [];
+  res.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .forEach((line, index) => {
+      const [used, total] = line.split(",").map((field) => Number(field.trim()));
+      if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return;
+      usedMb += used;
+      totalMb += total;
+      cards.push(`gpu${index}`);
+    });
+
+  if (cards.length === 0) return null;
+  return { usedMb, totalMb, cards };
+}
+
+/**
+ * GPU memory from whichever vendor's driver is present.
+ *
+ * AMD first, because it is a file read: no process, and no cost when there is no
+ * AMD card. `nvidia-smi` is only run when that finds nothing, so an AMD host
+ * never pays for a subprocess and an NVIDIA host pays for one.
+ */
+export async function readGpuMemory(deps: {
+  drmRoot?: string;
+  exec?: ExecFn;
+}): Promise<GpuMemory | null> {
+  const amd = await readAmdMemoryMb(deps.drmRoot ?? DRM_ROOT);
+  if (amd) return amd;
+  return readNvidiaMemoryMb(deps.exec ?? defaultExec);
+}
+
+/**
  * The two memory figures the status page and /loader/state report. Separate from
  * MemReader, which is the swap gate's narrow contract: the gate only ever needs
  * MemAvailable, and widening it would put display concerns in the code that
@@ -126,10 +191,12 @@ export class ProcMemReader implements MemReader, MemoryProbes {
   // declared explicitly rather than folded into the constructor signature.
   private readonly path: string;
   private readonly drmRoot: string;
+  private readonly exec: ExecFn;
 
-  constructor(path: string = MEMINFO, drmRoot: string = DRM_ROOT) {
+  constructor(path: string = MEMINFO, drmRoot: string = DRM_ROOT, exec: ExecFn = defaultExec) {
     this.path = path;
     this.drmRoot = drmRoot;
+    this.exec = exec;
   }
 
   async availableMb(): Promise<number> {
@@ -141,7 +208,7 @@ export class ProcMemReader implements MemReader, MemoryProbes {
   }
 
   async gpu(): Promise<GpuMemory | null> {
-    return readGpuMemoryMb(this.drmRoot);
+    return readGpuMemory({ drmRoot: this.drmRoot, exec: this.exec });
   }
 }
 

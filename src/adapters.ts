@@ -297,8 +297,11 @@ export function warnOnAdapterGaps(adapters: EngineAdapter[]): void {
     if (a.config.health.readyWhen === "loaded" && !a.config.loadPath) {
       warn("engine expects model-level readiness but defines no load_path", { engine: a.name });
     }
-    if (a.config.adapter === "strata" && !a.config.apiKeyEnv) {
-      warn("strata engine has no api_key_env; /v1/chat/completions will be rejected upstream", {
+    if (a.config.health.readyWhen === "loaded" && !a.config.apiKeyEnv) {
+      // Engines that report model-level readiness are the ones observed to require
+      // a key on /v1 as well as on their own endpoints. Without one, every client
+      // request is rejected upstream, which looks like a client fault.
+      warn("engine has no api_key_env; /v1/chat/completions may be rejected upstream", {
         engine: a.name,
       });
     }

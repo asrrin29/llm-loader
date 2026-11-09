@@ -101,9 +101,17 @@ Neither action is taken while a request is in flight.
 The status page shows two bars: GPU memory and system memory. Both fill with use, against
 the totals that host actually has.
 
-GPU memory is read from the `amdgpu` driver's own files under `/sys/class/drm`, so it needs
-no extra software and no elevation. Cards that report no VRAM are skipped, which is correct for
-an integrated GPU. If nothing reports VRAM, the bar is absent rather than showing zero.
+GPU memory is read from whichever driver is present, with no configuration:
+
+- **AMD.** The `amdgpu` driver exposes VRAM as files under `/sys/class/drm`. No extra
+  software and no elevation. Cards that report no VRAM are skipped, which is correct for an
+  integrated GPU.
+- **NVIDIA.** The proprietary driver writes no such files, so `nvidia-smi --query-gpu` is
+  run instead.
+
+AMD is tried first because it is a file read. `nvidia-smi` is only run when that finds
+nothing, so an AMD host never starts a process for it. If neither answers, the bar is absent
+rather than showing zero.
 
 System memory is read from `/proc/meminfo`. The figure the loader compares against before
 starting an engine is `MemAvailable`, and that is a system-memory figure only: the loader
@@ -162,16 +170,45 @@ box. The key can be typed into either field. `Basic` is no weaker than `Bearer` 
 deployment: both send the key in clear text over plain HTTP, and the default bind address
 is loopback.
 
-## Adapters
+## Engines
 
-`adapter` is `"strata"` or `"maya"`. These are the only supported engines.
+An engine is described by what can be observed about it, never by its product name. There
+is no list of supported engines to consult. If a server speaks OpenAI-compatible HTTP and
+runs as a systemd unit, it can be added to the config.
 
-They are not interchangeable. Each one reports readiness differently, and each releases
-memory differently. Adding a third engine means writing an adapter, not editing a config
-line. If you need a general proxy in front of any OpenAI-compatible server, this project
-is not that.
+Two fields carry the differences between engines, and they are the only ones that matter:
+
+| Field | Question it answers |
+| --- | --- |
+| `health.ready_when` | Does a running server mean a model is loaded (`loaded`), or only that the server is up (`reachable`)? |
+| `load_path`, `unload_path` | Can the engine be told to load or release one model? `null` means it cannot. |
+
+An engine that is `reachable` and offers neither path is still fully usable: the loader
+treats a running unit as a usable one, and the only control offered is **Stop engine**.
+That is how the second engine in the example config works, and it is the common case for
+servers that load their model at startup.
+
+Unknown keys in an engine block are rejected at startup and named, because a misspelled
+`load_pat` would otherwise be discarded silently and the engine would look like one with no
+load endpoint.
+
+Earlier versions had an `adapter` field naming a product. It changed nothing about how an
+engine was reached, so it is gone; a config that still has it is rejected with a message
+saying what to use instead.
 
 ## Requirements
+
+Two things are assumed about the engines, and they are not configurable:
+
+- **Each engine runs as a systemd unit.** The loader starts and stops engines through
+  `systemctl`; it never spawns a process of its own. This is what keeps each engine's
+  cgroup, its environment, and its journal separate, and it is why a unit that dies on its
+  own is visible as one event with a reason attached.
+- **Each engine speaks OpenAI-compatible HTTP.** `/v1/models` and `/v1/chat/completions`
+  are forwarded. The engine's own key is supplied by the loader, never by the client.
+
+Each engine also needs its own address. Two engines on one port cannot both answer on it,
+and the config is rejected at startup when they collide.
 
 Node 22.6 or newer. That is a minimum, and it is not the whole answer. What matters is
 whether the interpreter can run a `.ts` file. Type stripping appeared in 22.6 behind
@@ -257,7 +294,8 @@ Routing, the engine lifecycle, and auth are in use on that host. Performance is 
 measured: switch time while a request is in flight, memory reclaim timing with real model
 sizes, and behaviour with more than two engines.
 
-The supported adapters are `strata` and `maya` only.
+Engines are not limited to any product. What has been run in production is two engines
+with different readiness models; more than two has not been measured.
 
 [`PLAN.md`](PLAN.md) and [`docs/`](docs/) record the design decisions and the reasons for
 them. They are a record of choices, not a description of current behaviour. The session log

@@ -91,10 +91,22 @@
 
   // One entry per engine. Only one engine runs at a time: the scheduler holds a
   // single lock across all of them.
+  //
+  // An engine is described by what can be observed about it, not by its product
+  // name, so any OpenAI-compatible server that runs as a systemd unit can be
+  // listed here. Two fields carry the real differences:
+  //   health.ready_when  "loaded" means a running server has a model ready;
+  //                      "reachable" means a running server is all there is to
+  //                      know, which is normal for servers that load at startup.
+  //   load_path/unload_path  null when the engine has no such endpoint. An
+  //                      engine without unload_path is only offered "Stop".
+  //
+  // Each engine needs its own address. Two engines on one port are rejected at
+  // startup, because the symptom otherwise is one engine that never looks
+  // reachable.
   "engines": [
     {
       "name": "strata",
-      "adapter": "strata",
       // Use the unit the host already has, in its existing form. The loader only
       // calls systemctl start and systemctl stop for it.
       "unit": "strata.service",
@@ -124,7 +136,6 @@
     },
     {
       "name": "maya-glm",
-      "adapter": "maya",
       // A concrete system unit, not the llm-engine@ template. It does not start at
       // boot and uses Restart=no, so the loader is the only thing that starts it.
       // The engine's flags live in its own JSON, not in the unit.
@@ -147,7 +158,6 @@
     },
     {
       "name": "maya-ds4",
-      "adapter": "maya",
       // Concrete system unit, no boot start, Restart=no. As above.
       "unit": "maya-ds4.service",
       "unit_scope": "system",

@@ -44,7 +44,7 @@ function bayBoard(scheduler: Scheduler): string {
       <div class="bay ${occupied ? "is-occupied" : ""} ${e.state === "failed" ? "is-fault" : ""}">
         <div class="bay-id">
           <span class="bay-name">${escapeHtml(e.name)}</span>
-          <span class="bay-sub">${escapeHtml(e.adapter)} · ${escapeHtml(e.baseUrl)}</span>
+          <span class="bay-sub">${escapeHtml(e.unit)} · ${escapeHtml(e.baseUrl)}</span>
         </div>
         <div class="bay-state">
           <span class="chip chip-${escapeHtml(e.state)}">${STATE_LABEL[e.state] ?? escapeHtml(e.state)}</span>

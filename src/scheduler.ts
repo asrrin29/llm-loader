@@ -900,7 +900,6 @@ export class Scheduler {
       homeStopRequested: this.homeStopRequested,
       engines: [...this.engines.values()].map((h) => ({
         name: h.config.name,
-        adapter: h.config.adapter,
         unit: h.config.unit,
         // Decides whether "Unload model" is offered for this engine. An engine
         // with no model-level endpoint can only be stopped.

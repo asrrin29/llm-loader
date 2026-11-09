@@ -132,7 +132,6 @@ async function startFixture(
     engines: [
       {
         name: "strata",
-        adapter: "strata",
         unit: "strata.service",
         unitScope: "system",
         baseUrl: `http://127.0.0.1:${strataPort}`,
@@ -144,7 +143,6 @@ async function startFixture(
       },
       {
         name: "maya",
-        adapter: "maya",
         unit: "maya-ds4.service",
         unitScope: "system",
         baseUrl: `http://127.0.0.1:${mayaPort}`,

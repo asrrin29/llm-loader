@@ -30,7 +30,6 @@ function baseConfig() {
     engines: [
       {
         name: "strata",
-        adapter: "strata",
         unit: "strata.service",
         unit_scope: "system",
         base_url: "http://127.0.0.1:8124",
@@ -42,7 +41,6 @@ function baseConfig() {
       },
       {
         name: "maya-ds4",
-        adapter: "maya",
         unit: "maya-ds4.service",
         unit_scope: "system",
         base_url: "http://127.0.0.1:8125",
@@ -168,10 +166,63 @@ test("duplicate engine and model names are rejected", () => {
   assert.throws(() => validateConfig(dupModel), /duplicate model id "qwen3.8-flash-next-iq3_s"/);
 });
 
-test("unknown adapter is rejected", () => {
+test("an engine is not named by a product, so any engine block is accepted", () => {
+  // Nothing in the loader needs to recognise an engine. An OpenAI-compatible
+  // server it has never heard of is configured exactly like one it has: a unit,
+  // an address, and which endpoints answer which questions.
+  const ok = baseConfig();
+  ok.engines.push({
+    name: "llama-server",
+    unit: "llama-server.service",
+    base_url: "http://127.0.0.1:8080",
+    api_key_env: null,
+    health: { state_url: "/health", models_url: "/v1/models", ready_when: "reachable" },
+    load_path: null,
+    unload_path: null,
+    log_path: null,
+  });
+  ok.models.push({
+    id: "llama-gguf",
+    engine: "llama-server",
+    upstream_model: "qwen2.5-7b-q4",
+    owned_by: "llama-server",
+    context_length: null,
+  });
+  const parsed = validateConfig(ok);
+  assert.equal(parsed.engines.length, 3);
+  assert.equal(parsed.engines[2].health.readyWhen, "reachable");
+});
+
+test("the retired adapter field is rejected with the field that replaces it", () => {
   const bad = baseConfig();
-  bad.engines[0].adapter = "llama.cpp";
-  assert.throws(() => validateConfig(bad), /adapter must be "strata" or "maya"/);
+  bad.engines[0].adapter = "strata";
+  assert.throws(
+    () => validateConfig(bad),
+    /unknown key\(s\): adapter\. The "adapter" field is no longer used/,
+    "a config written for an earlier version must say what to change",
+  );
+});
+
+test("a misspelled engine key is rejected rather than ignored", () => {
+  // Silently dropping it would leave the engine looking like one with no load
+  // endpoint, which is a much harder fault to trace.
+  const bad = baseConfig();
+  bad.engines[0].load_pat = "/load";
+  assert.throws(() => validateConfig(bad), /unknown key\(s\): load_pat/);
+});
+
+test("two engines on one address are rejected", () => {
+  // Without this, one engine reports "not reachable" forever and reads as broken.
+  const bad = baseConfig();
+  bad.engines[1].base_url = bad.engines[0].base_url;
+  assert.throws(() => validateConfig(bad), /both use 127\.0\.0\.1:8124\. Each engine needs its own address/);
+});
+
+test("two engines may share a port on different hosts", () => {
+  const ok = baseConfig();
+  ok.engines[0].base_url = "http://127.0.0.1:8080";
+  ok.engines[1].base_url = "http://127.0.0.2:8080";
+  assert.equal(validateConfig(ok).engines.length, 2);
 });
 
 test("https upstreams are rejected (loopback engines speak http)", () => {

@@ -11,7 +11,6 @@ import type { MemReader } from "../src/mem.ts";
 
 const STRATA: EngineConfig = {
   name: "strata",
-  adapter: "strata",
   unit: "strata.service",
   unitScope: "system",
   baseUrl: "http://127.0.0.1:8124",
@@ -24,7 +23,6 @@ const STRATA: EngineConfig = {
 
 const MAYA: EngineConfig = {
   name: "maya-ds4",
-  adapter: "maya",
   unit: "maya-ds4.service",
   unitScope: "system",
   baseUrl: "http://127.0.0.1:8125",

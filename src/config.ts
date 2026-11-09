@@ -5,7 +5,6 @@
 // with a clear message, not surface as a confusing 500 later.
 import { readFile } from "node:fs/promises";
 
-export type AdapterName = "strata" | "maya";
 export type ReadyWhen = "loaded" | "reachable";
 
 export interface ListenConfig {
@@ -26,9 +25,20 @@ export interface PolicyConfig {
   startRetries: number;
 }
 
+/**
+ * One inference engine on this host. Every field describes something observable:
+ * a systemd unit, an address, and which endpoints answer which questions. No
+ * field names a product, so an engine the loader has never heard of is described
+ * the same way as one it has.
+ *
+ * Two fields carry the real differences between engines: `health.readyWhen`
+ * answers whether a running server means a model is loaded, and the presence of
+ * `loadPath`/`unloadPath` answers whether the engine can be told to load or
+ * release one. An engine that is OpenAI-compatible but offers neither is still
+ * usable; the loader simply treats a reachable server as a usable one.
+ */
 export interface EngineConfig {
   name: string;
-  adapter: AdapterName;
   unit: string;
   unitScope: "system" | "user";
   baseUrl: string;
@@ -261,15 +271,41 @@ function engineNumberMap(
   return out;
 }
 
+/**
+ * Keys an engine block may contain. Unknown ones are rejected rather than
+ * ignored: a misspelled `load_pat` would otherwise be discarded silently, and the
+ * engine would then be treated as having no load endpoint.
+ */
+const ENGINE_KEYS = new Set([
+  "name",
+  "unit",
+  "unit_scope",
+  "base_url",
+  "api_key_env",
+  "health",
+  "load_path",
+  "unload_path",
+  "log_path",
+]);
+
+function rejectUnknownKeys(raw: Record<string, unknown>, allowed: Set<string>, where: string): void {
+  const unknown = Object.keys(raw).filter((k) => !allowed.has(k));
+  if (unknown.length === 0) return;
+  // "adapter" named a product rather than an observable, and changed nothing
+  // about how an engine was reached, so it is gone. A config written for an
+  // earlier version still has it, and that is the one mistake worth naming.
+  const hint = unknown.includes("adapter")
+    ? ' The "adapter" field is no longer used: describe an engine with health.ready_when, load_path and unload_path instead.'
+    : "";
+  throw new ConfigError(`${where} has unknown key(s): ${unknown.join(", ")}.${hint}`);
+}
+
 function parseEngine(raw: unknown, index: number): EngineConfig {
   const where = `engines[${index}]`;
   if (!isObj(raw)) throw new ConfigError(`${where} must be an object`);
 
   const name = str(req(raw, "name", where), `${where}.name`);
-  const adapter = str(req(raw, "adapter", where), `${where}.adapter`) as AdapterName;
-  if (adapter !== "strata" && adapter !== "maya") {
-    throw new ConfigError(`${where}.adapter must be "strata" or "maya", got "${adapter}"`);
-  }
+  rejectUnknownKeys(raw, ENGINE_KEYS, where);
   const unitScope = (raw.unit_scope ?? "system") as EngineConfig["unitScope"];
   if (unitScope !== "system" && unitScope !== "user") {
     throw new ConfigError(`${where}.unit_scope must be "system" or "user"`);
@@ -295,7 +331,6 @@ function parseEngine(raw: unknown, index: number): EngineConfig {
 
   return {
     name,
-    adapter,
     unit: str(req(raw, "unit", where), `${where}.unit`),
     unitScope,
     baseUrl: url.toString().replace(/\/$/, ""),
@@ -354,9 +389,26 @@ export function validateConfig(raw: unknown): LoaderConfig {
   const engines = enginesRaw.map(parseEngine);
 
   const engineNames = new Set<string>();
+  // An address, not just a port: two engines can share a port on different hosts,
+  // and that is legitimate.
+  const engineAddresses = new Map<string, string>();
   for (const e of engines) {
     if (engineNames.has(e.name)) throw new ConfigError(`duplicate engine name "${e.name}"`);
     engineNames.add(e.name);
+
+    // Two engines on one address cannot both answer on it. The symptom without
+    // this check is one engine reporting "not reachable" forever, because the
+    // other one owns the port, which reads as a broken engine rather than a
+    // duplicated address.
+    const address = new URL(e.baseUrl).host;
+    const other = engineAddresses.get(address);
+    if (other !== undefined) {
+      throw new ConfigError(
+        `engines "${other}" and "${e.name}" both use ${address}. Each engine needs its own address.`,
+      );
+    }
+    engineAddresses.set(address, e.name);
+
     const ePort = new URL(e.baseUrl).port || "80";
     if (Number(ePort) === listen.port) {
       throw new ConfigError(

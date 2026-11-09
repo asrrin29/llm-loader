@@ -370,8 +370,11 @@ curl -s localhost:8123/loader/state | jq '{resident, memory, engines: [.engines[
 
 `memory.system` is the pair the system bar is drawn from, and `memory.availableMb` is the
 value `policy.required_mem_mb` is compared against. `memory.gpu` is VRAM, reported for the
-operator and never used in that comparison. It is `null` on a host whose cards expose no
-VRAM files. To see the same figures from the driver directly, which needs no elevation:
+operator and never used in that comparison. It is `null` when no driver on the host reports
+VRAM.
+
+On an AMD host, the figures come from the driver's own files. To read them directly, which
+needs no elevation:
 
 ```sh
 cat /sys/class/drm/card0/device/mem_info_vram_used
@@ -380,6 +383,10 @@ cat /sys/class/drm/card0/device/mem_info_vram_total
 
 Those two numbers, in bytes, are what the GPU bar shows. A card with no such files is
 skipped, so an integrated GPU does not add a zero to the total.
+
+The NVIDIA proprietary driver writes no such files. There, the figures come from
+`nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits`, which
+reports the same two numbers in MiB.
 
 At the unit level, which needs no elevation:
 
