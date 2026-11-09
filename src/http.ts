@@ -12,6 +12,7 @@ import type { Socket } from "node:net";
 import type { LoaderConfig } from "./config.ts";
 import type { GpuMemory, MemoryProbes, MemSnapshot } from "./mem.ts";
 import { Scheduler, LoaderError, UnknownModelError } from "./scheduler.ts";
+import { faviconSvg } from "./icons.ts";
 import {
   proxyHttp,
   proxyWebSocket,
@@ -449,6 +450,20 @@ export async function handleRequest(
 
     if (path === "/loader/events") {
       json(res, 200, { events: deps.events.slice(0, 100) });
+      return;
+    }
+
+    if (path === "/loader/icon.svg" && req.method === "GET") {
+      // A permanent address, for the same reason /loader/status has one: `/` is
+      // the running engine's address, so an icon there cannot be relied on. An
+      // engine's own page declares its own icon, and a browser uses that first.
+      res.writeHead(200, {
+        "content-type": "image/svg+xml",
+        "content-length": Buffer.byteLength(faviconSvg),
+        // The bytes never change, and this page is opened repeatedly.
+        "cache-control": "public, max-age=86400",
+      });
+      res.end(faviconSvg);
       return;
     }
 

@@ -7,6 +7,7 @@
 // means "occupied", the way an engineering drawing marks a filled section.
 import type { Scheduler } from "./scheduler.ts";
 import type { GpuMemory, MemSnapshot } from "./mem.ts";
+import { palette } from "./palette.ts";
 
 interface EventEntry {
   at: number;
@@ -203,15 +204,16 @@ export function statusPage(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/loader/icon.svg" type="image/svg+xml">
 <title>llm-loader · engine bay</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root{
-    --panel:#1C1F24; --raise:#252A31; --rule:#39414B;
+    --panel:${palette.panel}; --raise:#252A31; --rule:${palette.rule};
     --ink:#EDEAE3; --dim:#8A93A0;
-    --amber:#E8A33D; --teal:#4FB3A9; --red:#D45B4C;
+    --amber:${palette.amber}; --teal:#4FB3A9; --red:#D45B4C;
     --display:"Archivo Black","Helvetica Neue",system-ui,sans-serif;
     --sans:"IBM Plex Sans","Helvetica Neue",system-ui,sans-serif;
     --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
