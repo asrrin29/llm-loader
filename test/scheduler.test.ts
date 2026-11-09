@@ -89,7 +89,12 @@ class FakeAdapter implements EngineAdapter {
   }
   async requestUnload(): Promise<UnloadOutcome> {
     this.unloadCalls++;
-    return this.config.unloadPath ? this.unloadOutcome : { kind: "unsupported" };
+    if (!this.config.unloadPath) return { kind: "unsupported" };
+    // An engine that answers "unloaded" no longer reports a model. A fake that kept
+    // reporting one would hide any bug where the loader believed a model was still
+    // loaded after asking for it to be released.
+    if (this.unloadOutcome.kind === "unloaded") this.ready = false;
+    return this.unloadOutcome;
   }
   async tailLog(): Promise<string> {
     return "fake engine log line";
@@ -111,9 +116,25 @@ class FakeSystemctl implements Partial<Systemctl> {
   startFailures = 0;
   /** False models a unit that starts but whose model never loads. */
   makeReadyOnStart = true;
+  /** What unitState() reports instead of what this fake is doing. */
+  reportedState: string | null = null;
+  reportedLoadState = "loaded";
+  result = "success";
+  execMainStatus: number | null = null;
+  startToken = "ts-0";
+  stateReads = 0;
+  stateFails = 0;
 
   constructor(unit: string) {
     this.unit = unit;
+  }
+
+  /** The unit changed without the scheduler taking part. */
+  stopExternally(reason: "clean" | "killed" = "clean"): void {
+    this.active = false;
+    if (this.adapter) this.adapter.ready = false;
+    this.result = reason === "clean" ? "success" : "exit-code";
+    this.execMainStatus = reason === "clean" ? null : 137;
   }
 
   async start(): Promise<void> {
@@ -124,6 +145,7 @@ class FakeSystemctl implements Partial<Systemctl> {
     }
     this.started++;
     this.active = true;
+    this.startToken = `ts-${this.started}`;
     if (this.adapter && this.makeReadyOnStart) this.adapter.ready = true;
   }
   async stop(): Promise<void> {
@@ -148,6 +170,22 @@ class FakeSystemctl implements Partial<Systemctl> {
   }
   async isFullyStopped(): Promise<boolean> {
     return !this.active;
+  }
+  async unitState() {
+    this.stateReads++;
+    if (this.stateFails > 0) {
+      this.stateFails--;
+      throw new Error("systemctl show failed: Transport endpoint is not connected");
+    }
+    return {
+      loadState: this.reportedLoadState,
+      activeState: this.reportedState ?? (this.active ? "active" : "inactive"),
+      subState:
+        this.reportedState === "activating" ? "start-pre" : this.active ? "running" : "dead",
+      result: this.result,
+      execMainStatus: this.execMainStatus,
+      execMainStartTimestamp: this.startToken,
+    };
   }
 }
 
@@ -487,4 +525,359 @@ test("status reports per-model state so clients can see what is cold", async () 
     ["ready", "stopped"],
   );
   h.scheduler.release("strata");
+});
+
+// ---- a change made outside the loader ---------------------------------------
+
+test("reconcile notices a unit stopped by hand and clears the resident engine", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+  assert.equal(h.scheduler.status().resident, "strata");
+
+  // `systemctl stop strata.service` on the host. The scheduler took no part.
+  h.units.get("strata")!.stopExternally();
+  const changes = await h.scheduler.reconcile();
+
+  assert.equal(h.scheduler.status().resident, null, "an engine that is gone is not resident");
+  assert.equal(h.scheduler.status().engines.find((e) => e.name === "strata")!.state, "stopped");
+  assert.match(changes[0].message, /strata is inactive\/dead \(success\); it was stopped outside the loader/);
+});
+
+test("reconcile names the exit status when the kernel killed the engine", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  // Out of memory: SIGKILL, which systemd reports as exit status 137.
+  h.units.get("strata")!.stopExternally("killed");
+  const changes = await h.scheduler.reconcile();
+
+  assert.match(changes[0].message, /exit-code \(exit status 137\)/);
+  assert.equal(h.scheduler.status().resident, null);
+});
+
+test("a unit in transition is not reported as a change", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  h.units.get("strata")!.reportedState = "activating";
+  const changes = await h.scheduler.reconcile();
+
+  assert.deepEqual(changes, [], "activating is neither up nor down");
+  assert.equal(h.scheduler.status().resident, "strata", "the belief must survive a transition");
+});
+
+test("a failed state read changes nothing and is reported once", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  h.units.get("strata")!.stateFails = 1;
+  const changes = await h.scheduler.reconcile();
+
+  assert.equal(h.scheduler.status().resident, "strata", "a failed read must not empty the machine");
+  assert.match(changes[0].message, /could not read strata\.service/);
+  assert.equal(changes[0].level, "warn");
+});
+
+test("a unit that is not loaded is reported as a configuration problem", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  h.units.get("strata")!.reportedLoadState = "not-found";
+  const changes = await h.scheduler.reconcile();
+
+  assert.match(changes[0].message, /unit strata\.service is not-found, not a running service/);
+  assert.match(changes[0].message, /check the unit name in the config/);
+});
+
+test("reconcile reads every unit, so an engine started by hand is seen", async () => {
+  const h = harness();
+  await h.scheduler.reconcile();
+  // A unit the loader believes is stopped is still read. Not reading it is what
+  // would let a person's `systemctl start` go unnoticed until the loader started a
+  // second engine beside it and that one failed to allocate.
+  assert.equal(h.units.get("strata")!.stateReads, 1);
+  assert.equal(h.units.get("maya-ds4")!.stateReads, 1);
+});
+
+test("a start made outside the loader is adopted when it reports a model", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  // Someone restarted the unit and its model came up on its own.
+  const unit = h.units.get("strata")!;
+  unit.stopExternally();
+  await h.scheduler.reconcile();
+  unit.active = true;
+  unit.startToken = "ts-external";
+  h.adapters.get("strata")!.ready = true;
+
+  const changes = await h.scheduler.reconcile();
+  assert.match(changes[0].message, /strata reports a loaded model that the loader did not load; now using it/);
+  assert.equal(h.scheduler.status().resident, "strata");
+});
+
+test("a start outside the loader makes no assumption about the model", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  const unit = h.units.get("strata")!;
+  unit.stopExternally();
+  await h.scheduler.reconcile();
+  // The unit is up; nothing has loaded a model into it.
+  unit.active = true;
+  unit.startToken = "ts-external";
+
+  const changes = await h.scheduler.reconcile();
+  assert.match(changes[0].message, /strata was started outside the loader; no model is loaded in it/);
+  assert.equal(h.scheduler.status().resident, null, "an up-but-empty unit is not a resident engine");
+  assert.equal(h.scheduler.status().engines.find((e) => e.name === "strata")!.state, "stopped");
+});
+
+test("the loader's own stop is never reported as an external change", async () => {
+  const h = harness({ policy: { guestIdleEvictS: 1 } });
+  let clock = 1_000_000;
+  await h.scheduler.acquire("deepseek");
+  h.scheduler.release("maya-ds4");
+  h.setNow(2_000_000);
+
+  const changes = await h.scheduler.evictIdle().then(() => h.scheduler.reconcile());
+  assert.deepEqual(
+    changes.filter((c) => c.message.includes("maya-ds4 is inactive")),
+    [],
+    "the loader stopped this engine; reporting it back as a change is noise",
+  );
+  void clock;
+});
+
+// ---- the home engine after a stop -------------------------------------------
+
+test("a guest evicted on idle is followed by the home engine", async () => {
+  const h = harness({ policy: { guestIdleEvictS: 1 } });
+  await h.scheduler.acquire("deepseek");
+  h.scheduler.release("maya-ds4");
+  h.setNow(2_000_000);
+
+  const res = await h.scheduler.evictIdle();
+  assert.equal(res.evicted, "maya-ds4");
+  assert.equal(h.scheduler.status().resident, "strata", "the home engine is what should be serving");
+  assert.equal(h.units.get("strata")!.started, 1);
+});
+
+test("a home engine stopped by hand stays stopped", async () => {
+  const h = harness({ policy: { guestIdleEvictS: 1 } });
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  // The operator stops it on the host.
+  h.units.get("strata")!.stopExternally();
+  await h.scheduler.reconcile();
+  assert.equal(h.scheduler.status().homeStopRequested, true);
+
+  // A guest runs, then goes idle. The machine is empty, and the home engine must
+  // not come back on its own.
+  await h.scheduler.acquire("deepseek");
+  h.scheduler.release("maya-ds4");
+  h.setNow(3_000_000);
+  const res = await h.scheduler.evictIdle();
+  assert.equal(res.evicted, "maya-ds4");
+  assert.equal(h.scheduler.status().resident, null, "a stop the operator chose stays a stop");
+  assert.equal(h.units.get("strata")!.started, 1, "the home engine was not started again");
+});
+
+test("a request for the home engine clears the suppression", async () => {
+  const h = harness({ policy: { guestIdleEvictS: 1 } });
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+  h.units.get("strata")!.stopExternally();
+  await h.scheduler.reconcile();
+  assert.equal(h.scheduler.status().homeStopRequested, true);
+
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+  assert.equal(h.scheduler.status().homeStopRequested, false);
+
+  // And the next idle eviction does bring it back.
+  await h.scheduler.acquire("deepseek");
+  h.scheduler.release("maya-ds4");
+  h.setNow(3_000_000);
+  await h.scheduler.evictIdle();
+  assert.equal(h.scheduler.status().resident, "strata");
+});
+
+test("starting the home engine from the page clears the suppression", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+  h.units.get("strata")!.stopExternally();
+  await h.scheduler.reconcile();
+
+  await h.scheduler.startEngine("strata");
+  assert.equal(h.scheduler.status().homeStopRequested, false);
+  assert.equal(h.scheduler.status().resident, "strata");
+});
+
+test("a start seen on the host clears the suppression", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+  h.units.get("strata")!.stopExternally();
+  await h.scheduler.reconcile();
+  assert.equal(h.scheduler.status().homeStopRequested, true);
+
+  const unit = h.units.get("strata")!;
+  unit.active = true;
+  unit.startToken = "ts-by-hand";
+  h.adapters.get("strata")!.ready = true;
+  await h.scheduler.reconcile();
+
+  assert.equal(h.scheduler.status().homeStopRequested, false, "a person started it; that is the answer");
+});
+
+test("stopByRequest records intent so the home engine is not restarted", async () => {
+  const h = harness({ policy: { guestIdleEvictS: 1 } });
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  await h.scheduler.stopByRequest();
+  assert.equal(h.units.get("strata")!.stopped, 1);
+  assert.equal(h.scheduler.status().homeStopRequested, true);
+  assert.equal(h.scheduler.status().resident, null);
+});
+
+test("a guest stopped by request does not suppress the home engine", async () => {
+  const h = harness();
+  await h.scheduler.acquire("deepseek");
+  h.scheduler.release("maya-ds4");
+
+  await h.scheduler.stopByRequest();
+  assert.equal(h.scheduler.status().homeStopRequested, false, "the request was about the guest, not the home engine");
+});
+
+// ---- manual controls --------------------------------------------------------
+
+test("unloadModel releases the model and leaves the unit running", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  const done = await h.scheduler.unloadModel();
+  assert.equal(done.engine, "strata");
+  assert.equal(h.adapters.get("strata")!.unloadCalls, 1);
+  assert.equal(h.units.get("strata")!.stopped, 0, "the process stays up; that is the point of unloading");
+  assert.equal(h.scheduler.status().resident, null);
+});
+
+test("an engine with no model-level unload is refused with the reason", async () => {
+  const h = harness();
+  await h.scheduler.acquire("deepseek");
+  h.scheduler.release("maya-ds4");
+
+  await assert.rejects(() => h.scheduler.unloadModel(), /maya-ds4 has no model-level unload; stop the engine instead/);
+  assert.equal(h.units.get("maya-ds4")!.stopped, 0, "refusing must not stop the unit by the back door");
+});
+
+test("unloading is refused while a request is in flight, and says how many", async () => {
+  const h = harness();
+  const handle = await h.scheduler.acquire("qwen");
+
+  await assert.rejects(() => h.scheduler.unloadModel(), /strata has 1 request\(s\) in flight/);
+  assert.equal(h.adapters.get("strata")!.unloadCalls, 0);
+
+  h.scheduler.release(handle.config.name);
+  const done = await h.scheduler.unloadModel();
+  assert.equal(done.engine, "strata");
+});
+
+test("unloading the home engine suppresses it like a stop does", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  await h.scheduler.unloadModel();
+  assert.equal(h.scheduler.status().homeStopRequested, true);
+});
+
+test("starting an engine while another is resident is refused", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  await assert.rejects(() => h.scheduler.startEngine("maya-ds4"), /strata is resident; stop it before starting/);
+  assert.equal(h.units.get("maya-ds4")!.started, 0, "two engines at once is the thing this must never do");
+});
+
+test("status reports which engines can unload, so the page asks the right question", async () => {
+  const h = harness();
+  const st = h.scheduler.status();
+  assert.equal(st.engines.find((e) => e.name === "strata")!.supportsUnload, true);
+  assert.equal(st.engines.find((e) => e.name === "maya-ds4")!.supportsUnload, false);
+});
+
+test("a poll does not reload a model that was just unloaded by hand", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  const loadCallsAfterStart = h.adapters.get("strata")!.loadCalls;
+  await h.scheduler.unloadModel();
+  // The unit is still running - unloading is not stopping - and Strata reports it
+  // reachable with no model. A poll that read that as "an engine appeared" would
+  // load the model straight back and undo the request.
+  const changes = await h.scheduler.reconcile();
+  assert.deepEqual(changes, [], "nothing changed; nothing is reported");
+  assert.equal(
+    h.adapters.get("strata")!.loadCalls,
+    loadCallsAfterStart,
+    "the model must not be reloaded by a poll",
+  );
+  assert.equal(h.scheduler.status().resident, null);
+  assert.equal(h.scheduler.status().homeStopRequested, true);
+});
+
+test("a poll does not repeat itself about an engine that is up and empty", async () => {
+  const h = harness();
+  // The unit is running and no model has been loaded into it. The loader knows
+  // this already, so a second poll saying so again is noise in the event list.
+  h.units.get("strata")!.active = true;
+  await h.scheduler.reconcile();
+  const second = await h.scheduler.reconcile();
+  assert.deepEqual(second.filter((c) => c.message.includes("strata")), []);
+});
+
+test("a condition that persists is reported once, not every poll", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+
+  h.units.get("strata")!.stateFails = 10;
+  const first = await h.scheduler.reconcile();
+  const second = await h.scheduler.reconcile();
+  assert.equal(first.length, 1);
+  assert.deepEqual(second, [], "the same fault restated every 30s hides the events that matter");
+
+  // A recovery, then a new failure, is news again.
+  h.units.get("strata")!.stateFails = 0;
+  await h.scheduler.reconcile();
+  h.units.get("strata")!.stateFails = 1;
+  const third = await h.scheduler.reconcile();
+  assert.match(third[0].message, /could not read strata\.service/);
+});
+
+test("a unit that stays not-found is reported once", async () => {
+  const h = harness();
+  await h.scheduler.acquire("qwen");
+  h.scheduler.release("strata");
+  h.units.get("strata")!.reportedLoadState = "not-found";
+
+  const first = await h.scheduler.reconcile();
+  const second = await h.scheduler.reconcile();
+  assert.equal(first.length, 1);
+  assert.deepEqual(second, []);
 });

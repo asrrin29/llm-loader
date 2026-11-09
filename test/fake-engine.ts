@@ -3,6 +3,7 @@
 // instead of a mock.
 import http from "node:http";
 import net from "node:net";
+import { gzipSync } from "node:zlib";
 import { Buffer } from "node:buffer";
 
 export interface FakeEngineOptions {
@@ -116,6 +117,26 @@ export class FakeEngine {
 <body><div id="dash">fake engine dashboard</div>
 <script>new WebSocket("ws://" + location.host + "/ws/stats");fetch("/api/status",{headers:{Origin:location.origin}});</script>
 </body></html>`);
+      }
+
+      // A page sent compressed. The loader must not try to edit it: decoding a
+      // body in order to insert a few bytes, then re-encoding it, risks producing
+      // something the browser cannot read.
+      if (url === "/compressed") {
+        const gz = gzipSync(`<!doctype html><body><div id="dash">compressed dashboard</div></body>`);
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "content-encoding": "gzip",
+          "content-length": String(gz.length),
+        });
+        return res.end(gz);
+      }
+
+      // A page larger than the loader will buffer. Passed through untouched.
+      if (url === "/big") {
+        const body = `<body>${"x".repeat(300_000)}</body>`;
+        res.writeHead(200, { "content-type": "text/html", "content-length": String(Buffer.byteLength(body)) });
+        return res.end(body);
       }
 
       if (url === "/app.js" && this.opts.dashboard) {

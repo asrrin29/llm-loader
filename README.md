@@ -9,13 +9,19 @@ model whose engine is not running starts that engine through systemd, waits for 
 then forwards the request. An engine that has been idle long enough is stopped, and the
 engine configured as `home_engine` is started again.
 
+Changes you make on the host are seen. A unit you stop or start with `systemctl` is
+reported on the status page, and llm-loader stops claiming an engine that is gone. A stop
+you choose is respected: the home engine is not started again after you stop it.
+
 There are no runtime dependencies and no build step. Node runs the TypeScript source
 directly.
 
 ## Terms
 
 - **home engine** — the engine named by `policy.home_engine`. llm-loader keeps it loaded
-  between requests and starts it again when another engine stops.
+  between requests and starts it again when another engine stops. A stop you make by hand
+  is an exception: after that, it stays stopped until a model on it is requested or you
+  start it again.
 - **guest** — any other engine. It runs only while a client is using it.
 - **ready** — an engine's process is running and its model answers on its port.
 
@@ -32,6 +38,8 @@ llm-loader removes the manual step:
   forwarded. The client receives a slow first response instead of an error.
 - An idle guest is stopped. Its memory is freed, and the home engine is started again, so
   the machine is not left with nothing loaded.
+- Engines can also be stopped and started from the status page, or from buttons added to
+  the running engine's own page.
 
 ## How requests are routed
 
@@ -53,6 +61,13 @@ so requiring a key would hide the answer:
 - `GET /loader/events` — recent start, stop, and refuse decisions
 - `POST /loader/switch` — switch to a named engine
 - `POST /loader/evict` — stop a guest and free its memory
+- `POST /loader/unload` — release the running engine's model and leave its process up
+- `POST /loader/stop` — stop the running engine through the drain path
+- `POST /loader/start` — start a named engine, when nothing is running
+
+The last three are also buttons. They accept JSON, and they accept a browser form post;
+a form post is answered with a redirect back to the status page. `unload` is refused for
+an engine that has no model-level endpoint, and refused while a request is in flight.
 - `GET /health` — which engine is running, and how many engines are configured
 - `GET /v1/models` — the model list, because clients read it before choosing a model
 
@@ -62,6 +77,41 @@ can reach the port. `/v1/chat/completions` and the engine dashboards always requ
 
 `/` belongs to the engine that is running, so it is not a fixed address for llm-loader's
 own page. It changes with the loaded engine, and it requires a key. Use `/loader/status`.
+
+## Controls on the page you are looking at
+
+While an engine is running, llm-loader adds two buttons to that engine's own web page:
+**Unload model** and **Stop engine**. The status page carries the same controls, plus
+**Start engine** for an engine that is not running.
+
+The buttons are HTML forms. They carry no script and no style, so an engine's own
+Content-Security-Policy does not block them. A page is only edited when it is HTML, is
+not compressed, and is small enough to hold in memory; anything else is passed through
+unchanged. A page with no closing body tag is left alone.
+
+Unloading and stopping are different. Unload asks the engine to release the model and
+keeps the process running, so loading it again does not pay for startup. Stop takes the
+unit down. Only an engine configured with an `unload_path` is offered an unload button.
+Neither action is taken while a request is in flight.
+
+## Changing engines on the host
+
+llm-loader reads every unit's state on the same timer that enforces the idle policy. A
+change it did not make is reported with the reason systemd gives:
+
+- A unit stopped by hand, or one that failed on its own, is reported as
+  `stopped outside the loader`, with `Result` and the exit status when there is one. An
+  engine killed for memory reads as `exit-code (exit status 137)`. llm-loader stops
+  treating it as running.
+- A unit started by hand is noticed. If it reports a loaded model, llm-loader uses it. If
+  it is up with nothing loaded, llm-loader says so and assumes nothing.
+- A unit whose name is not in systemd is reported as a configuration problem, not as a
+  stopped engine.
+- A state read that fails changes nothing. The failure is reported once, and llm-loader
+  keeps its current belief.
+
+These reads need no elevation, so the sudoers grant stays limited to starting and stopping
+units. See `deploy/README.md`.
 
 ## Long loads
 

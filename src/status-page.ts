@@ -48,6 +48,7 @@ function bayBoard(scheduler: Scheduler): string {
           <span class="chip chip-${escapeHtml(e.state)}">${STATE_LABEL[e.state] ?? escapeHtml(e.state)}</span>
           ${home ? '<span class="chip chip-home">home</span>' : ""}
         </div>
+        <div class="bay-actions">${bayControls(status, e)}</div>
         <div class="bay-meta">
           ${e.inFlight ? `<span>${e.inFlight} request${e.inFlight === 1 ? "" : "s"} in flight</span>` : ""}
           ${e.idleSeconds !== null ? `<span>idle ${e.idleSeconds}s</span>` : ""}
@@ -57,6 +58,38 @@ function bayBoard(scheduler: Scheduler): string {
       </div>`;
     })
     .join("");
+}
+
+/**
+ * Controls for one engine, as plain forms.
+ *
+ * A form needs no script. The page already uses script for the same actions, and
+ * that is kept because it is quicker, but a form works when script is blocked or
+ * has failed, and "stop this engine" is the action a person most needs when the
+ * page is not behaving.
+ *
+ * Unload is offered only for an engine that can release its model and keep the
+ * process up. Stop is offered for the engine that is running. Start is offered for
+ * one that is not, and only when nothing else is running: one engine at a time
+ * holds the memory.
+ */
+function bayControls(
+  status: ReturnType<Scheduler["status"]>,
+  e: ReturnType<Scheduler["status"]>["engines"][number],
+): string {
+  const forms: string[] = [];
+  if (status.resident === e.name) {
+    if (e.supportsUnload) {
+      forms.push(`<form method="post" action="/loader/unload"><button type="submit">Unload model</button></form>`);
+    }
+    forms.push(`<form method="post" action="/loader/stop"><button type="submit">Stop engine</button></form>`);
+  } else if (!status.resident && (e.state === "stopped" || e.state === "failed")) {
+    forms.push(
+      `<form method="post" action="/loader/start"><input type="hidden" name="engine" value="${escapeHtml(e.name)}">`
+        + `<button type="submit">Start engine</button></form>`,
+    );
+  }
+  return forms.join("");
 }
 
 function modelTable(scheduler: Scheduler): string {
@@ -104,9 +137,15 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
   const headline = residentName
     ? `${escapeHtml(residentName)} is holding the hardware`
     : "Nothing is loaded. The GPUs are free.";
+  // An empty machine has two different reasons, and they need different answers.
+  // One is normal: nothing has been asked for. The other is a stop someone chose,
+  // and reading it as a fault would send the operator to look for a problem that
+  // is not there.
   const subline = residentName
-    ? "Reaching another engine's dashboard means swapping it in — that is a deliberate act, not a side effect of browsing."
-    : "A request for any model below will start its engine. A large model takes minutes to load.";
+    ? "Another engine's models are available. Requesting one stops this engine first."
+    : status.homeStopRequested
+      ? `Nothing is loaded. ${escapeHtml(status.homeEngine ?? "The home engine")} is stopped because you stopped it, and it stays stopped until you start it or a model on it is requested.`
+      : "A request for any model below starts its engine. A large model takes minutes to load.";
 
   const memBlock =
     memAvailableMb === null
@@ -160,6 +199,8 @@ export function statusPage(scheduler: Scheduler, events: EventEntry[], memAvaila
   .bay-name{font-family:var(--display);font-size:1.15rem;letter-spacing:-.005em}
   .bay-sub{font-family:var(--mono);font-size:.74rem;color:var(--dim)}
   .bay-state{display:flex;gap:.4rem;align-items:flex-start}
+  .bay-actions{display:flex;gap:.4rem;align-items:flex-start}
+  .bay-actions form{display:inline}
   .bay-meta{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.9rem;font-size:.8rem;color:var(--dim)}
   .bay-fault{grid-column:1/-1;color:var(--red);font-size:.78rem;white-space:pre-wrap;
              border-left:2px solid var(--red);padding-left:.6rem;margin-top:.3rem}

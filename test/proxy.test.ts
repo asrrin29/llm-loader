@@ -1,0 +1,50 @@
+// The proxy's own logic, tested apart from a server: what it is safe to insert
+// into, and where the insertion goes.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { insertBeforeClosingBody, controlForms } from "../src/proxy.ts";
+
+test("the block goes before the closing body tag", () => {
+  const out = insertBeforeClosingBody("<html><body><p>hi</p></body></html>", "<b>X</b>");
+  assert.equal(out, "<html><body><p>hi</p><b>X</b></body></html>");
+});
+
+test("a page with no closing body tag is left alone", () => {
+  // A fragment, an error page, or a page cut off. Adding a tag to it would make
+  // a document the engine never sent.
+  assert.equal(insertBeforeClosingBody("<div>partial</div>", "<b>X</b>"), null);
+  assert.equal(insertBeforeClosingBody("<body><p>unclosed", "<b>X</b>"), null);
+});
+
+test("the tag is matched regardless of case or spacing", () => {
+  for (const page of ["<body></BODY>", "<body></body >", "<body></Body\t>"]) {
+    const out = insertBeforeClosingBody(page, "<b>X</b>");
+    assert.ok(out !== null && out.includes("<b>X</b>"), `must match ${page}`);
+  }
+});
+
+test("a page that mentions the tag inside a script still gets the block in the document", () => {
+  // The last occurrence is the real end of the document. The first is a string in
+  // a script, and inserting there would put the block inside the script.
+  const page = '<body><script>document.write("</body>");</script></body>';
+  const out = insertBeforeClosingBody(page, "<b>X</b>")!;
+  const at = out.indexOf("<b>X</b>");
+  assert.ok(at > out.indexOf("</script>"), "the block belongs after the script, not inside it");
+});
+
+test("the controls are plain forms", () => {
+  // A page may send a Content-Security-Policy that refuses inline scripts and
+  // inline styles. Forms with a method and an action are not affected.
+  const html = controlForms(true);
+  assert.ok(!html.includes("<script"), "no script");
+  assert.ok(!html.includes("style="), "no inline style");
+  assert.match(html, /<form method="post" action="\/loader\/unload">/);
+  assert.match(html, /<form method="post" action="\/loader\/stop">/);
+});
+
+test("an engine that cannot unload its model is not offered an unload button", () => {
+  const html = controlForms(false);
+  assert.ok(!html.includes("/loader/unload"));
+  assert.match(html, /action="\/loader\/stop"/, "stopping is always possible");
+});

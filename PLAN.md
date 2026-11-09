@@ -181,6 +181,9 @@ own ports as a fallback that requires no proxying at all.
 | `GET /health`, `GET /loader/state` | loader up, which engine is resident, FSM states, last-used times, pending starts |
 | `POST /loader/switch` `{"model": "..."}` | pre-warm a model on purpose, so the swap cost is paid deliberately |
 | `POST /loader/evict` | release the resident engine now |
+| `POST /loader/unload` | release the model and keep the process up, for engines that offer it |
+| `POST /loader/stop`, `POST /loader/start` | take the unit down, or bring one up, from a page or a script |
+| `POST /loader/*` from a browser form | answered with a redirect, so a reload does not repeat the action |
 | `GET /loader/events` | recent lifecycle decisions (why an engine was stopped, how long a load took) |
 
 Structured single-line logs, `engine=`/`model=`/`request_id=` fields, safe for `journalctl` + grep.

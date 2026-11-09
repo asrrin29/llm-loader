@@ -20,6 +20,13 @@ class FakeUnit implements Partial<Systemctl> {
   active = false;
   started = 0;
   stopped = 0;
+  /** What unitState() reports for ActiveState, when it differs from `active`. */
+  reportedState: string | null = null;
+  /** Why a unit that is not active stopped, as systemd's Result property. */
+  result = "success";
+  execMainStatus: number | null = null;
+  /** Changed on every start, the way systemd's ExecMainStartTimestamp behaves. */
+  startToken = "ts-0";
   private readonly engine: FakeEngine;
   private readonly opts: { failStart?: boolean };
 
@@ -31,11 +38,22 @@ class FakeUnit implements Partial<Systemctl> {
     if (this.opts.failStart) throw new Error("Failed to start: Result: resources");
     this.started++;
     this.active = true;
+    this.startToken = `ts-${this.started}`;
   }
   async stop(): Promise<void> {
     this.stopped++;
     this.active = false;
     this.engine.loaded = false;
+  }
+  /**
+   * Stop the way the host does: change the unit without telling the loader. The
+   * loader can only learn this by reading unit state.
+   */
+  stopExternally(reason: "clean" | "killed" = "clean"): void {
+    this.active = false;
+    this.engine.loaded = false;
+    this.result = reason === "clean" ? "success" : "exit-code";
+    this.execMainStatus = reason === "clean" ? null : 137;
   }
   async restart(): Promise<void> {}
   async status() {
@@ -47,6 +65,18 @@ class FakeUnit implements Partial<Systemctl> {
       mainPid: this.active ? 42 : 0,
     };
   }
+  async unitState() {
+    const active = this.reportedState === null ? this.active : this.reportedState === "active";
+    const activeState = this.reportedState ?? (this.active ? "active" : "inactive");
+    return {
+      loadState: "loaded",
+      activeState,
+      subState: active ? "running" : this.reportedState === "activating" ? "start-pre" : "dead",
+      result: this.result,
+      execMainStatus: this.execMainStatus,
+      execMainStartTimestamp: this.startToken,
+    };
+  }
   async isFullyStopped(): Promise<boolean> {
     return !this.active;
   }
@@ -55,6 +85,8 @@ class FakeUnit implements Partial<Systemctl> {
 interface Fixture {
   loaderPort: number;
   request: (path: string, init?: RequestInit & { body?: string }) => Promise<{ status: number; body: string; headers: Headers }>;
+  /** A submit from a browser: form encoding, and the headers a browser adds. */
+  formPost: (path: string, fields?: string) => Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }>;
   close: () => Promise<void>;
   scheduler: Scheduler;
   strata: FakeEngine;
@@ -178,9 +210,41 @@ async function startFixture(
     return { status: res.status, body: await res.text(), headers: res.headers };
   };
 
+  // A form post, sent as a browser sends one. Node's fetch rewrites Sec-Fetch-Mode
+  // to "cors" whatever the caller asks for, so the headers a browser sends can only
+  // be produced with a raw request.
+  const formPost = (path: string, fields = "") =>
+    new Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: loaderPort,
+          path,
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            "content-length": Buffer.byteLength(fields),
+            // The two headers a browser sends when a form is submitted.
+            "sec-fetch-mode": "navigate",
+            accept: "text/html,application/xhtml+xml",
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8"), headers: res.headers }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end(fields);
+    });
+
   return {
     loaderPort,
     request,
+    formPost,
     scheduler,
     strata,
     maya,
@@ -673,6 +737,262 @@ test("/loader/state reports each engine's memory floor and the live MemAvailable
     f.mem.current = 12_345;
     const again = JSON.parse((await f.request("/loader/state")).body);
     assert.equal(again.memory.availableMb, 12_345, "memory must be read per request, not cached");
+  } finally {
+    await f.close();
+  }
+});
+
+// ---- controls on the page the user is looking at -----------------------------
+
+test("an engine's dashboard receives both controls before </body>", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const page = await f.request("/");
+    assert.equal(page.status, 200);
+    assert.match(page.body, /fake engine dashboard/, "the engine's own page must still be there");
+    assert.match(page.body, /<form method="post" action="\/loader\/unload">/);
+    assert.match(page.body, /<form method="post" action="\/loader\/stop">/);
+    // The controls must be inside the document, not appended after it.
+    const controls = page.body.indexOf("llm-loader-controls");
+    const closing = page.body.lastIndexOf("</body>");
+    assert.ok(controls > 0 && controls < closing, "the block belongs before </body>");
+  } finally {
+    await f.close();
+  }
+});
+
+test("an engine with no model-level unload is offered only Stop engine", async () => {
+  const f = await startFixture();
+  try {
+    // maya has no unload_path, so asking for its model is not a real option.
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek", messages: [{ role: "user", content: "x" }] }),
+    });
+    const page = await f.request("/");
+    assert.match(page.body, /<form method="post" action="\/loader\/stop">/);
+    assert.ok(!page.body.includes("/loader/unload"), "no button that cannot work");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a compressed or oversized page is returned exactly as the engine sent it", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const compressed = await f.request("/compressed");
+    assert.equal(compressed.headers.get("content-encoding"), "gzip", "not decoded on the way through");
+    // The header has to be forwarded. A gzipped body sent without it reaches the
+    // browser as bytes it is not told are compressed.
+    assert.match(compressed.body, /compressed dashboard/, "the body still decodes at the other end");
+
+    const big = await f.request("/big");
+    assert.ok(big.body.includes("xxx"), "the body still arrives");
+    assert.ok(!big.body.includes("llm-loader-controls"), "a page too large to buffer is not edited");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a non-HTML response is not touched", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const asset = await f.request("/app.js");
+    assert.equal(asset.body, "console.log('asset');");
+  } finally {
+    await f.close();
+  }
+});
+
+test("the content-length of an edited page is corrected", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const page = await f.request("/");
+    const declared = Number(page.headers.get("content-length"));
+    assert.ok(declared > 0, "the engine declared a length");
+    assert.equal(declared, Buffer.byteLength(page.body), "the browser must be told the new size");
+  } finally {
+    await f.close();
+  }
+});
+
+// ---- the control endpoints ---------------------------------------------------
+
+test("POST /loader/stop drains and stops, and the home engine stays stopped", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const res = await f.request("/loader/stop", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.body).stopped, true);
+    assert.equal(f.units.strata.stopped, 1);
+    assert.equal(f.scheduler.status().resident, null);
+
+    // The point of the latch: an empty machine does not restart the home engine.
+    await f.scheduler.restoreHomeEngine("test");
+    assert.equal(f.units.strata.started, 0, "a stop the operator chose is respected");
+  } finally {
+    await f.close();
+  }
+});
+
+test("POST /loader/unload releases the model and leaves the process running", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const res = await f.request("/loader/unload", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.body).unloaded, "strata");
+    assert.equal(f.units.strata.stopped, 0, "unloading is not stopping");
+    assert.equal(f.strata.loaded, false, "the engine was asked to release the model");
+  } finally {
+    await f.close();
+  }
+});
+
+test("unloading an engine that cannot unload says so plainly", async () => {
+  const f = await startFixture();
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek", messages: [{ role: "user", content: "x" }] }),
+    });
+    const res = await f.request("/loader/unload", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(res.status, 400);
+    assert.match(JSON.parse(res.body).error.message, /no model-level unload; stop the engine instead/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a form post returns 303 to the loader's page, not JSON", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const res = await f.formPost("/loader/stop");
+    assert.equal(res.status, 303);
+    assert.equal(res.headers["location"], "/loader/status");
+    assert.equal(res.body, "");
+  } finally {
+    await f.close();
+  }
+});
+
+test("POST /loader/start starts an engine named in the form", async () => {
+  const f = await startFixture();
+  try {
+    const res = await f.request("/loader/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ engine: "strata" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.body).started, "strata");
+    assert.equal(f.scheduler.status().resident, "strata");
+  } finally {
+    await f.close();
+  }
+});
+
+test("the status page offers Start for an engine that is stopped, as a form", async () => {
+  const f = await startFixture();
+  try {
+    const page = await f.request("/loader/status");
+    assert.match(page.body, /action="\/loader\/start"/);
+    assert.match(page.body, /name="engine" value="strata"/);
+    // No Stop button when nothing is running: there is nothing to stop.
+    assert.ok(!page.body.includes('action="/loader/stop"'));
+  } finally {
+    await f.close();
+  }
+});
+
+test("the status page says why a stopped home engine is staying stopped", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    await f.request("/loader/stop", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    const page = await f.request("/loader/status");
+    assert.match(page.body, /stopped because you stopped it/);
+    assert.match(page.body, /action="\/loader\/start"/, "and it offers the way back");
+
+    // A machine that is merely idle is described differently.
+    const g = await startFixture();
+    try {
+      const idle = await g.request("/loader/status");
+      assert.ok(!idle.body.includes("stopped because you stopped it"));
+    } finally {
+      await g.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("a failed control records the reason where the operator will look", async () => {
+  const f = await startFixture();
+  try {
+    // Nothing is resident, so there is nothing to unload.
+    const res = await f.formPost("/loader/unload");
+    assert.equal(res.status, 200, "a browser needs a page, not a JSON error");
+    assert.match(res.body, /That did not work/);
+    const events = await f.request("/loader/events");
+    assert.match(events.body, /unload failed: no engine is resident/);
+  } finally {
+    await f.close();
+  }
+});
+
+// ---- noticing a stop made on the host ---------------------------------------
+
+test("a unit stopped on the host is reported and the loader stops claiming it", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    assert.equal(f.scheduler.status().resident, "strata");
+
+    // `systemctl stop strata.service`, with no part played by the loader.
+    f.units.strata.stopExternally();
+    const changes = await f.scheduler.reconcile();
+    assert.match(changes[0].message, /stopped outside the loader/);
+    assert.equal(f.scheduler.status().resident, null);
+
+    // The loader's own page now describes the machine as it is.
+    const page = await f.request("/loader/status");
+    assert.match(page.body, /Nothing is loaded/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a start made on the host is taken over", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    f.units.strata.stopExternally();
+    await f.scheduler.reconcile();
+    assert.equal(f.scheduler.status().homeStopRequested, true);
+
+    // Someone starts it again on the host, and its model comes up.
+    f.units.strata.active = true;
+    f.units.strata.startToken = "ts-by-hand";
+    f.strata.loaded = true;
+    const changes = await f.scheduler.reconcile();
+    assert.match(changes[0].message, /reports a loaded model that the loader did not load/);
+    assert.equal(f.scheduler.status().resident, "strata");
+    assert.equal(f.scheduler.status().homeStopRequested, false);
   } finally {
     await f.close();
   }

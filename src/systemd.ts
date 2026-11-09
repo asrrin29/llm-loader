@@ -78,6 +78,42 @@ export interface UnitStatus {
   mainPid: number;
 }
 
+/**
+ * Unit state including why it stopped. `UnitStatus` answers "is it up". This
+ * answers "why is it not up", which is what a stop the loader did not make needs
+ * in order to be reported usefully.
+ *
+ * `execMainStartTimestamp` is compared for change, never for ordering. systemd
+ * formats it as a wall-clock string, so deciding whether a start followed some
+ * other event would need a timezone and a clock that both sides agree on. Whether
+ * the value changed is the only question worth asking: a change means the unit was
+ * started again.
+ */
+export interface UnitState {
+  /** "loaded", "not-found", "masked", or "error". */
+  loadState: string;
+  /** "active", "inactive", "failed", "activating", or "deactivating". */
+  activeState: string;
+  /** For example "running", "dead", or "start-pre". */
+  subState: string;
+  /** Why a unit that is not active stopped: "success", "exit-code", "signal", "resources". */
+  result: string;
+  /** Exit status of the main process when `result` is "exit-code", else null. */
+  execMainStatus: number | null;
+  /** systemd's start timestamp, or null when the unit has never started. */
+  execMainStartTimestamp: string | null;
+}
+
+/** Parse `systemctl show` output. A property that is absent stays absent. */
+function parseProperties(stdout: string): Map<string, string> {
+  const parsed = new Map<string, string>();
+  for (const line of stdout.split("\n")) {
+    const eq = line.indexOf("=");
+    if (eq > 0) parsed.set(line.slice(0, eq), line.slice(eq + 1));
+  }
+  return parsed;
+}
+
 export class Systemctl {
   /**
    * A user-scope manager needs no elevation. A system manager does when the
@@ -107,13 +143,12 @@ export class Systemctl {
   /**
    * Build the argv for one systemctl call.
    *
-   * Flags come before the verb, then the verb, then the unit. That order is not
-   * cosmetic: `systemctl --no-pager show unit.service` is valid and
-   * `systemctl --no-pager unit.service` is not - systemctl treats the first
-   * non-option argument as the verb and answers "Unknown command verb". An
-   * earlier version took `action` as a parameter and never put it in the array,
-   * so every call was malformed; through sudo it surfaced as a password prompt
-   * because no NOPASSWD rule matches an argv with no verb in it.
+   * Flags come before the verb, then the verb, then the unit. That order is
+   * required: `systemctl --no-pager show unit.service` is valid and
+   * `systemctl --no-pager unit.service` is not, because systemctl treats the first
+   * non-option argument as the verb and answers "Unknown command verb". Through
+   * sudo, a call with no verb matches no NOPASSWD rule and fails as an interactive
+   * authentication request instead of reporting the mistake.
    *
    * test/systemd.test.ts asserts these argv strings appear verbatim in
    * deploy/sudoers.d/llm-loader, because the two files must agree exactly and
@@ -150,23 +185,55 @@ export class Systemctl {
    * Read unit state. `systemctl show` succeeds even for unknown units, so
    * loadState is checked by the caller rather than assumed here.
    */
-  async status(unit: string): Promise<UnitStatus> {
-    const props = ["LoadState", "ActiveState", "SubState", "UnitFileState", "MainPID"];
+  /** Run `systemctl show` for named properties and parse the result. */
+  private async show(unit: string, props: string[]): Promise<Map<string, string>> {
     const res = await this.run("show", unit, props.map((p) => `--property=${p}`), 10_000);
     if (res.code !== 0) {
       throw new SystemdError(unit, "show", res.stderr.trim() || `exit ${res.code}`, res.stderr, res.command);
     }
-    const parsed = new Map<string, string>();
-    for (const line of res.stdout.split("\n")) {
-      const eq = line.indexOf("=");
-      if (eq > 0) parsed.set(line.slice(0, eq), line.slice(eq + 1));
-    }
+    return parseProperties(res.stdout);
+  }
+
+  async status(unit: string): Promise<UnitStatus> {
+    const parsed = await this.show(unit, ["LoadState", "ActiveState", "SubState", "UnitFileState", "MainPID"]);
     return {
       loadState: parsed.get("LoadState") ?? "not-found",
       activeState: parsed.get("ActiveState") ?? "inactive",
       subState: parsed.get("SubState") ?? "unknown",
       unitFileState: parsed.get("UnitFileState") ?? "",
       mainPid: Number(parsed.get("MainPID") ?? "0") || 0,
+    };
+  }
+
+  /**
+   * Read unit state, including why a unit that is not active stopped.
+   *
+   * `Result=success` with `SubState=dead` is a clean stop. `Result=exit-code`
+   * with `ExecMainStatus=137` is a kill, most often out of memory. That
+   * distinction is the difference between "someone stopped it" and "the kernel
+   * stopped it", and the scheduler reports the two differently.
+   *
+   * A unit that is not loaded reports `loadState: "not-found"`. That is a
+   * configuration problem rather than a stopped engine, and callers must not treat
+   * it as one.
+   */
+  async unitState(unit: string): Promise<UnitState> {
+    const parsed = await this.show(unit, [
+      "LoadState",
+      "ActiveState",
+      "SubState",
+      "Result",
+      "ExecMainStatus",
+      "ExecMainStartTimestamp",
+    ]);
+    const status = parsed.get("ExecMainStatus");
+    return {
+      loadState: parsed.get("LoadState") ?? "not-found",
+      activeState: parsed.get("ActiveState") ?? "",
+      subState: parsed.get("SubState") ?? "unknown",
+      result: parsed.get("Result") ?? "unknown",
+      execMainStatus: status !== undefined && /^\d+$/.test(status) ? Number(status) : null,
+      execMainStartTimestamp: parsed.get("ExecMainStartTimestamp") ?? null,
     };
   }
 

@@ -152,11 +152,22 @@ async function main(): Promise<void> {
   });
   info("listening", { host: config.listen.host, port: config.listen.port });
 
-  // Idle policy needs a clock of its own: a client that stops making requests
-  // must still result in the hardware being freed.
+  // One timer does two jobs. Idle policy needs a clock of its own: a client that
+  // stops making requests must still result in the hardware being freed. The same
+  // tick reads unit state, so a stop made on the host is noticed within one
+  // interval. Reconciling first matters: an engine that stopped outside the loader
+  // is no longer resident, and the idle decision has to be made against that state
+  // rather than the one the scheduler is holding.
   const idleTimer = setInterval(() => {
     void scheduler
-      .evictIdle()
+      .reconcile()
+      .then((changes) => {
+        for (const c of changes) {
+          events.unshift({ at: Date.now(), level: c.level, message: c.message });
+        }
+      })
+      .catch((err) => warn("unit state check failed", { error: (err as Error).message }))
+      .then(() => scheduler.evictIdle())
       .then((r) => {
         if (r.evicted) {
           info("idle eviction", { engine: r.evicted });

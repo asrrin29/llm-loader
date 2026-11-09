@@ -85,6 +85,37 @@ export class Scheduler {
   private drainWaiters: Array<() => void> = [];
   private resident: string | null = null;
 
+  /**
+   * True while the home engine is meant to stay stopped. Set when the home engine
+   * stops and the loader did not choose that stop. While it is set, the loader
+   * does not return the home engine after evicting a guest.
+   *
+   * A stop made by hand, or by a control on the page, is a request for the engine
+   * to be off. Restarting it would undo something the operator just did.
+   */
+  private homeStopRequested = false;
+
+  /**
+   * True for the duration of a stop the loader itself started. A poll that lands
+   * during that window sees the unit go inactive because of this loader, and must
+   * not report it as a change made outside the loader.
+   */
+  private readonly loaderStopping = new Set<string>();
+
+  /**
+   * systemd's ExecMainStartTimestamp as last read, per engine. A change means the
+   * unit was started since that read, whether or not the loader started it.
+   */
+  private readonly unitStartToken = new Map<string, string | null>();
+
+  /**
+   * The last state condition reported for each engine, for example "read-failed" or
+   * "not-loaded". A condition that persists across polls is reported once: the same
+   * line every thirty seconds would push the events that do change off the list.
+   * A different condition is always reported, so recovery and new faults are seen.
+   */
+  private readonly reportedCondition = new Map<string, string>();
+
   constructor(deps: SchedulerDeps) {
     this.config = deps.config;
     this.mem = deps.mem;
@@ -180,6 +211,204 @@ export class Scheduler {
     }
   }
 
+  // ---- external changes -----------------------------------------------------
+
+  /**
+   * Compare what systemd reports for every engine against what the scheduler
+   * believes. This is the only way the loader learns about a change it did not
+   * make: `systemctl stop strata.service` on the host, a unit that failed on its
+   * own, or an engine someone started by hand.
+   *
+   * Both directions matter. A stop the loader does not notice leaves it reporting
+   * an engine that is gone. A start the loader does not notice is worse: the next
+   * request starts a second engine beside it, and the second cannot allocate.
+   *
+   * Every engine is read, including the ones believed stopped, so the cost is one
+   * short unelevated `systemctl show` per engine per tick. With a handful of
+   * engines that is negligible next to the tens of gigabytes a resident model
+   * holds, and it is the only way to see an engine appear.
+   *
+   * Returns a description of each change found, for the caller to put in the
+   * event list. A query that fails changes nothing and is reported at level
+   * "warn": a temporary systemctl failure must not make the loader conclude that
+   * every engine has disappeared.
+   */
+  async reconcile(): Promise<Array<{ level: "info" | "warn"; message: string }>> {
+    const changes: Array<{ level: "info" | "warn"; message: string }> = [];
+
+    for (const h of this.engines.values()) {
+      // The loader is mid-transition on this unit, so any state read now describes
+      // an action the loader itself took.
+      if (h.state === "starting" || h.state === "stopping") continue;
+      if (this.loaderStopping.has(h.config.name)) continue;
+
+      let st;
+      try {
+        st = await h.systemctl.unitState(h.config.unit);
+      } catch (err) {
+        if (this.noteCondition(h.config.name, "read-failed")) {
+          changes.push({
+            level: "warn",
+            message: `could not read ${h.config.unit}: ${(err as Error).message}; assuming ${h.config.name} is unchanged`,
+          });
+        }
+        continue;
+      }
+
+      // A unit that is not loaded is a configuration problem. It is not a stopped
+      // engine, and reporting it as one would send the reader to the wrong file.
+      if (st.loadState === "not-found" || st.loadState === "masked" || st.loadState === "error") {
+        h.state = "failed";
+        h.lastError = `unit ${h.config.unit} is ${st.loadState}`;
+        if (this.resident === h.config.name) this.resident = null;
+        if (this.noteCondition(h.config.name, `not-loaded:${st.loadState}`)) {
+          changes.push({
+            level: "warn",
+            message: `${h.config.name}: unit ${h.config.unit} is ${st.loadState}, not a running service; check the unit name in the config`,
+          });
+        }
+        continue;
+      }
+
+      // A good read ends any read failure or missing-unit condition, so a later
+      // failure is reported again rather than being treated as still known.
+      this.reportedCondition.delete(h.config.name);
+
+      const believedRunning = h.state === "ready" || h.state === "failed";
+      const token = st.execMainStartTimestamp;
+      const seen = this.unitStartToken.get(h.config.name);
+      const startedSinceLastRead = seen !== undefined && token !== seen;
+      this.unitStartToken.set(h.config.name, token);
+
+      if (st.activeState === "active") {
+        // A unit the loader is not tracking as running, or one that was restarted.
+        // Either way the model may or may not be loaded, so this probes rather than
+        // assumes: an engine can be up and empty, which is normal for Strata.
+        await this.adoptObservedStart(h, changes, startedSinceLastRead);
+        continue;
+      }
+
+      // Still coming up, or going down. Neither is a settled state yet.
+      if (st.activeState === "activating" || st.activeState === "deactivating") continue;
+      if (st.activeState !== "inactive" && st.activeState !== "failed") continue;
+
+      if (!believedRunning) continue;
+
+      const why =
+        st.result === "exit-code" && st.execMainStatus !== null
+          ? `${st.result} (exit status ${st.execMainStatus})`
+          : st.result;
+      const wasResident = this.resident === h.config.name;
+      this.forgetRunning(h);
+      if (this.config.policy.homeEngine === h.config.name && wasResident) {
+        this.homeStopRequested = true;
+      }
+      changes.push({
+        level: "info",
+        message: `${h.config.name} is ${st.activeState}/${st.subState} (${why}); it was stopped outside the loader`,
+      });
+    }
+
+    return changes;
+  }
+
+  /**
+   * Take note of an engine that is running but that the loader is not tracking.
+   *
+   * It becomes resident only if it reports a loaded model and nothing else is
+   * resident: one engine at a time holds the memory, so a second loaded engine is
+   * reported rather than adopted. A unit that is up with no model loaded changes
+   * nothing about what the loader will do next, and is only mentioned when that is
+   * a change - a unit that has been up and empty since a manual unload is not
+   * news every thirty seconds.
+   *
+   * `unitWasStarted` is what ends a stop the loader was respecting. The unit's
+   * start timestamp changing is evidence that a person started the unit. The unit
+   * merely being up is not: after "Unload model" the process is still running by
+   * design, and treating that observation as an invitation to load the model again
+   * would undo what was just asked for.
+   */
+  private async adoptObservedStart(
+    h: EngineHandle,
+    changes: Array<{ level: "info" | "warn"; message: string }>,
+    unitWasStarted: boolean,
+  ): Promise<void> {
+    const isHome = this.config.policy.homeEngine === h.config.name;
+    const probe = await h.adapter.probe().catch(() => null);
+
+    if (probe?.loaded) {
+      if (this.resident && this.resident !== h.config.name) {
+        changes.push({
+          level: "warn",
+          message: `${h.config.name} reports a loaded model while ${this.resident} is resident; two engines cannot both hold the memory`,
+        });
+        return;
+      }
+      const wasTracked = h.state === "ready";
+      h.state = "ready";
+      h.readyAtMs = this.now();
+      h.lastUsedMs = this.now();
+      h.lastError = null;
+      this.resident = h.config.name;
+      if (isHome) this.homeStopRequested = false;
+      if (!wasTracked) {
+        changes.push({
+          level: "info",
+          message: `${h.config.name} reports a loaded model that the loader did not load; now using it`,
+        });
+      }
+      return;
+    }
+
+    // A person started the unit, so a stop the loader was respecting is over.
+    if (isHome && unitWasStarted) this.homeStopRequested = false;
+    if (h.state === "ready" || h.state === "failed") {
+      h.state = "stopped";
+      h.readyAtMs = null;
+    }
+    // An engine that is up and empty is only worth mentioning when it has just
+    // appeared. Repeating it every thirty seconds buries the events that matter.
+    if (unitWasStarted) {
+      changes.push({
+        level: "info",
+        message: `${h.config.name} was started outside the loader; no model is loaded in it, so nothing was assumed`,
+      });
+    }
+  }
+
+  /**
+   * Record a state condition and say whether it is new. Call this before adding a
+   * message that describes a condition that will still be true on the next poll.
+   */
+  private noteCondition(engine: string, condition: string): boolean {
+    if (this.reportedCondition.get(engine) === condition) return false;
+    this.reportedCondition.set(engine, condition);
+    return true;
+  }
+
+  /** Drop every claim that this engine is running, without touching systemd. */
+  private forgetRunning(h: EngineHandle): void {
+    h.state = "stopped";
+    h.readyAtMs = null;
+    if (this.resident === h.config.name) this.resident = null;
+  }
+
+  /**
+   * Store the unit's current ExecMainStartTimestamp. Recording it at the moment
+   * the loader starts a unit is what keeps a later poll from reporting that start
+   * as a change made outside the loader.
+   */
+  private async recordStartToken(h: EngineHandle): Promise<void> {
+    try {
+      const st = await h.systemctl.unitState(h.config.unit);
+      this.unitStartToken.set(h.config.name, st.execMainStartTimestamp);
+    } catch {
+      // A failed read leaves no token, so the next poll records one and starts
+      // comparing from there. Nothing is concluded from a read that failed.
+      this.unitStartToken.delete(h.config.name);
+    }
+  }
+
   // ---- readiness ------------------------------------------------------------
 
   /**
@@ -256,6 +485,7 @@ export class Scheduler {
         if (attempt < this.config.policy.startRetries) await this.sleep(2_000);
       }
     }
+    if (!startErr) await this.recordStartToken(h);
     if (startErr) {
       h.state = "failed";
       h.lastError = startErr;
@@ -316,10 +546,15 @@ export class Scheduler {
       });
     }
 
+    // Marked for the duration of the unit stop so a poll running at the same time
+    // does not report this stop as one made outside the loader.
+    this.loaderStopping.add(h.config.name);
     try {
       await h.systemctl.stop(h.config.unit);
     } catch (err) {
       warn("unit stop reported an error", { engine: h.config.name, error: (err as Error).message });
+    } finally {
+      this.loaderStopping.delete(h.config.name);
     }
 
     // The part that actually prevents a failed swap: the process is gone, but the
@@ -349,6 +584,9 @@ export class Scheduler {
     h.state = "stopped";
     h.readyAtMs = null;
     if (this.resident === h.config.name) this.resident = null;
+    // The loader stopped this unit, so the absence of a start token is expected
+    // rather than evidence of a change.
+    this.unitStartToken.delete(h.config.name);
 
     if (!memOk) {
       return {
@@ -397,6 +635,10 @@ export class Scheduler {
           );
         }
       }
+
+      // A request for the home engine answers the question the latch was set by:
+      // whether it should be running.
+      if (this.config.policy.homeEngine === target.config.name) this.homeStopRequested = false;
 
       await this.ensureRunning(target);
 
@@ -476,6 +718,137 @@ export class Scheduler {
     });
   }
 
+  /**
+   * Stop the resident engine, then bring back the home engine.
+   *
+   * The home engine is the one meant to be available between sessions, so an
+   * empty machine is not its intended state. The exception is a stop the operator
+   * chose: once the home engine has been stopped by hand or by a control on the
+   * page, the loader leaves it off until a request or a person starts it again.
+   *
+   * A failed start is returned rather than thrown. The guest was still released,
+   * which was the point of the call, and a status response must not be lost
+   * because the next engine would not come up.
+   */
+  async restoreHomeEngine(reason: string): Promise<{ started: string | null; error: string | null }> {
+    const homeName = this.config.policy.homeEngine;
+    if (!homeName) return { started: null, error: null };
+    if (this.homeStopRequested) return { started: null, error: null };
+
+    const home = this.engines.get(homeName)!;
+    if (home.state === "ready" || home.state === "starting") return { started: null, error: null };
+
+    try {
+      await this.acquireForHome(homeName);
+      info("home engine restored", { engine: homeName, reason });
+      return { started: homeName, error: null };
+    } catch (err) {
+      warn("home engine could not be restored", { engine: homeName, reason, error: (err as Error).message });
+      return { started: null, error: (err as Error).message };
+    }
+  }
+
+  /**
+   * Release the resident engine's model and leave the process running.
+   *
+   * This is only possible for an engine that offers a model-level unload. It is
+   * cheaper than stopping the unit: the process stays up, so loading the model
+   * again does not pay for startup. An engine with no such endpoint is refused
+   * with a message that says so, rather than silently stopping the unit,
+   * because the operator asked for the cheaper of two actions.
+   *
+   * A busy engine is refused with the number of requests the loader is holding.
+   * Nothing is unloaded in that case; the caller decides whether to wait.
+   */
+  async unloadModel(): Promise<{ engine: string }> {
+    return this.withLock(async () => {
+      if (!this.resident) throw new LoaderError("no engine is resident", 409);
+      const h = this.engines.get(this.resident)!;
+      const inFlight = this.count(h.config.name);
+      if (inFlight > 0) {
+        throw new LoaderError(
+          `${h.config.name} has ${inFlight} request(s) in flight; the model stays loaded until they finish`,
+          409,
+          30,
+        );
+      }
+
+      const unload = await h.adapter.requestUnload();
+      if (unload.kind === "unsupported") {
+        throw new LoaderError(`${h.config.name} has no model-level unload; stop the engine instead`, 400);
+      }
+      if (unload.kind === "busy") {
+        throw new LoaderError(`${h.config.name} reports it is still busy`, 409, 30);
+      }
+      if (unload.kind === "error") {
+        throw new EngineUnavailableError(h.config.name, `unload failed: ${unload.message}`);
+      }
+
+      // The process is up and the model is not. That is the state an engine is in
+      // after startup and before a model is loaded, so ensureRunning probes it and
+      // re-loads the model when the next request for it arrives.
+      h.state = "stopped";
+      h.readyAtMs = null;
+      this.resident = null;
+      // Unloading the home engine by hand is a choice about that engine, so the
+      // loader must not put the model straight back.
+      if (this.config.policy.homeEngine === h.config.name) this.homeStopRequested = true;
+      return { engine: h.config.name };
+    });
+  }
+
+  /**
+   * Stop the resident engine because a person asked, through the drain path.
+   *
+   * Unlike an idle eviction, this records intent when the engine stopped is the
+   * home engine: the loader leaves it off until a request or the page starts it
+   * again.
+   */
+  async stopByRequest(): Promise<StopOutcome> {
+    return this.withLock(async () => {
+      if (!this.resident) return { ok: true as const };
+      const h = this.engines.get(this.resident)!;
+      if (this.config.policy.homeEngine === h.config.name) this.homeStopRequested = true;
+      return this.stopEngine(h, "requested by operator");
+    });
+  }
+
+  /**
+   * Undo a stop the operator chose, so the home engine may be started again.
+   * Called when the page starts an engine, or when a person starts the unit.
+   */
+  clearHomeStopRequested(): void {
+    this.homeStopRequested = false;
+  }
+
+  /** Start an engine by name, for the status page and for the return after an eviction. */
+  async startEngine(name: string): Promise<void> {
+    const h = this.engines.get(name);
+    if (!h) throw new LoaderError(`unknown engine "${name}"`, 400);
+    if (this.resident && this.resident !== name) {
+      throw new LoaderError(`${this.resident} is resident; stop it before starting ${name}`, 409);
+    }
+    // Starting an engine from the page answers the question the latch was set by.
+    if (this.config.policy.homeEngine === name) this.homeStopRequested = false;
+    await this.acquireForHome(name);
+  }
+
+  /**
+   * Start one engine without going through a model lookup. `acquire` is the
+   * request path and takes a model id; here the caller named an engine.
+   */
+  private async acquireForHome(name: string): Promise<void> {
+    const h = this.engines.get(name)!;
+    await this.withLock(async () => {
+      if (this.resident && this.resident !== name) {
+        throw new EngineUnavailableError(name, `${this.resident} is resident; one engine at a time`);
+      }
+      await this.ensureRunning(h);
+      this.resident = name;
+      h.lastUsedMs = this.now();
+    });
+  }
+
   /** Pre-warm a model deliberately, so the swap cost is paid on purpose. */
   async warm(modelId: string): Promise<EngineHandle> {
     const h = await this.acquire(modelId);
@@ -506,7 +879,13 @@ export class Scheduler {
       return declined(`idle ${idleS}s of ${this.config.policy.guestIdleEvictS}s`);
     }
     const res = await this.evict(`idle for ${idleS}s`);
-    if (res.evicted) return res;
+    if (res.evicted) {
+      // The machine is empty now, so the home engine should be back. Done after
+      // the eviction rather than inside it: the memory check that matters belongs
+      // to the swap, and this start is not a swap.
+      await this.restoreHomeEngine(`evicted ${res.evicted}`);
+      return res;
+    }
     return { ...res, declined: res.stopped.ok ? "not evicted" : res.stopped.reason };
   }
 
@@ -516,10 +895,16 @@ export class Scheduler {
     return {
       resident: this.resident,
       homeEngine: this.config.policy.homeEngine,
+      // The page has to show why the home engine is not coming back on its own.
+      // Without this, "I stopped it and it stayed stopped" looks like a fault.
+      homeStopRequested: this.homeStopRequested,
       engines: [...this.engines.values()].map((h) => ({
         name: h.config.name,
         adapter: h.config.adapter,
         unit: h.config.unit,
+        // Decides whether "Unload model" is offered for this engine. An engine
+        // with no model-level endpoint can only be stopped.
+        supportsUnload: h.config.unloadPath !== null,
         baseUrl: h.config.baseUrl,
         // The floor this engine needs before it will be started, and the current
         // MemAvailable. A swap that refuses for memory is far easier to reason

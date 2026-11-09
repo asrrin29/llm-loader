@@ -11,7 +11,14 @@ import type { Socket } from "node:net";
 
 import type { LoaderConfig } from "./config.ts";
 import { Scheduler, LoaderError, UnknownModelError } from "./scheduler.ts";
-import { proxyHttp, proxyWebSocket, upstreamUrl, readJsonBody } from "./proxy.ts";
+import {
+  proxyHttp,
+  proxyWebSocket,
+  upstreamUrl,
+  readJsonBody,
+  readFormOrJsonBody,
+  controlForms,
+} from "./proxy.ts";
 import { statusPage } from "./status-page.ts";
 import { info, warn, debug } from "./log.ts";
 
@@ -131,6 +138,104 @@ function respondError(res: ServerResponse, err: unknown, requestId: string): voi
   }
   warn("unhandled request error", { error: (err as Error).message, stack: (err as Error).stack, request_id: requestId });
   json(res, 500, errorBody(`internal loader error: ${(err as Error).message}`));
+}
+
+/**
+ * The three manual controls: unload, stop, start.
+ *
+ * Each is reachable two ways. A browser form posts `application/x-www-form-urlencoded`
+ * or nothing at all; a script posts JSON. The answer differs for the same reason:
+ * a browser gets a 303 back to the page it came from, so the browser does not
+ * re-post when it is reloaded, and a script gets JSON describing what happened.
+ *
+ * The `engine` field is honoured by "start" only. Unload and stop always act on
+ * the resident engine, because that is the only engine either action applies to.
+ */
+async function handleControl(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: RequestDeps,
+  action: "unload" | "stop" | "start",
+): Promise<void> {
+  const fields = await readFormOrJsonBody(req);
+  // A browser form post is a navigation, so its answer has to be a page. A script
+  // posts with an explicit content type and wants JSON. The header that records
+  // this is set by the browser itself, so the distinction does not depend on the
+  // request having a body or on a content type being present.
+  const fromBrowser =
+    String(req.headers["sec-fetch-mode"] ?? "") === "navigate" ||
+    String(req.headers["accept"] ?? "").includes("text/html");
+
+  let result: Record<string, unknown>;
+  try {
+    if (action === "unload") {
+      const done = await deps.scheduler.unloadModel();
+      deps.events.unshift({ at: Date.now(), level: "info", message: `unloaded the model on ${done.engine} (requested from the page)` });
+      result = { unloaded: done.engine };
+    } else if (action === "stop") {
+      const stopped = await deps.scheduler.stopByRequest();
+      const resident = deps.scheduler.status().resident;
+      deps.events.unshift({
+        at: Date.now(),
+        level: stopped.ok ? "info" : "warn",
+        message: stopped.ok ? "stopped the resident engine (requested from the page)" : `stop refused: ${stopped.detail}`,
+      });
+      result = { stopped: stopped.ok, resident, ...(stopped.ok ? {} : { detail: stopped.detail }) };
+    } else {
+      const status = deps.scheduler.status();
+      const engine = fields.engine ?? status.homeEngine;
+      if (!engine) {
+        json(res, 400, errorBody("no engine named and no home engine configured", "invalid_request_error"));
+        return;
+      }
+      await deps.scheduler.startEngine(engine);
+      deps.events.unshift({ at: Date.now(), level: "info", message: `started ${engine} (requested from the page)` });
+      result = { started: engine };
+    }
+  } catch (err) {
+    // Recorded either way, because the page a person reads after a failed control
+    // is the status page, and its event list is where the reason belongs.
+    deps.events.unshift({
+      at: Date.now(),
+      level: "warn",
+      message: `${action} failed: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    if (fromBrowser) {
+      respondControlError(res, err);
+      return;
+    }
+    throw err;
+  }
+
+  if (fromBrowser) {
+    // Return the browser to the loader's own page rather than the engine's: after
+    // a stop the engine has no page to show, and after an unload the loader's page
+    // is the one that says what happened. 303 so a reload does not repeat the post.
+    res.writeHead(303, { location: "/loader/status" });
+    res.end();
+    return;
+  }
+  json(res, 200, result);
+}
+
+/**
+ * A browser has no way to show a JSON error body, so a failed control answers with
+ * the loader's own page. The reason is in the event list the page already renders,
+ * which is where a person looks for "why didn't that work".
+ */
+function respondControlError(res: ServerResponse, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  const body = `<!doctype html><meta charset=utf-8><title>llm-loader</title>
+<body style="font:16px system-ui;margin:2rem;max-width:44rem">
+<p><strong>That did not work.</strong> ${escapeText(message)}</p>
+<p><a href="/loader/status">Back to the engine page</a></p>
+</body>`;
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function escapeText(s: string): string {
+  return s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c] as string);
 }
 
 function shortRequestId(): string {
@@ -358,6 +463,21 @@ export async function handleRequest(
       return;
     }
 
+    if (path === "/loader/unload" && req.method === "POST") {
+      await handleControl(req, res, deps, "unload");
+      return;
+    }
+
+    if (path === "/loader/stop" && req.method === "POST") {
+      await handleControl(req, res, deps, "stop");
+      return;
+    }
+
+    if (path === "/loader/start" && req.method === "POST") {
+      await handleControl(req, res, deps, "start");
+      return;
+    }
+
     if (path === "/v1/chat/completions" || path === "/v1/completions" || path === "/v1/embeddings") {
       await handleChatCompletion(req, res, deps, requestId, path);
       return;
@@ -372,6 +492,9 @@ export async function handleRequest(
         // Dashboards call the engine's own authenticated endpoints, so the
         // engine's key has to be supplied here too.
         setHeaders: handle?.adapter.authHeaders() ?? {},
+        // The engine's dashboard is the page a person is looking at when the model
+        // is loaded, so that is where the controls to release it belong.
+        injectHtml: controlForms(handle?.config.unloadPath != null),
       });
       if (status === -1) {
         json(res, 502, errorBody(`resident engine did not answer on ${base}`), { "retry-after": "10" });

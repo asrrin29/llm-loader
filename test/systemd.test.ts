@@ -258,3 +258,71 @@ test("every engine unit in the shipped config is covered by the shipped sudoers 
     }
   }
 });
+
+// ---- unit state, including why a unit stopped --------------------------------
+
+const SHOW_STOPPED_CLEAN = [
+  "LoadState=loaded",
+  "ActiveState=inactive",
+  "SubState=dead",
+  "Result=success",
+  "ExecMainStatus=0",
+  "ExecMainStartTimestamp=Thu 2026-10-29 21:14:02 UTC",
+].join("\n");
+
+const SHOW_KILLED = [
+  "LoadState=loaded",
+  "ActiveState=failed",
+  "SubState=failed",
+  "Result=exit-code",
+  "ExecMainStatus=137",
+  "ExecMainStartTimestamp=Thu 2026-10-29 21:14:02 UTC",
+].join("\n");
+
+test("unitState reports why a unit stopped", async () => {
+  const { exec, calls } = fakeExec({ stdout: SHOW_STOPPED_CLEAN });
+  const st = await new Systemctl("system", exec, true).unitState("strata.service");
+  assert.deepEqual(st, {
+    loadState: "loaded",
+    activeState: "inactive",
+    subState: "dead",
+    result: "success",
+    execMainStatus: 0,
+    execMainStartTimestamp: "Thu 2026-10-29 21:14:02 UTC",
+  });
+  assert.match(calls[0].args.join(" "), /--property=ExecMainStartTimestamp/);
+});
+
+test("unitState keeps the exit status of a killed process", async () => {
+  const { exec } = fakeExec({ stdout: SHOW_KILLED });
+  const st = await new Systemctl("system", exec, false).unitState("maya-ds4.service");
+  assert.equal(st.activeState, "failed");
+  assert.equal(st.result, "exit-code");
+  assert.equal(st.execMainStatus, 137, "137 is the number that says out of memory");
+});
+
+test("a unit with no ActiveState is reported as not found, not as stopped", async () => {
+  // systemctl answers `MainPID=0` and nothing else for a unit that does not
+  // exist. Reading that as "stopped" would send the reader to the engine instead
+  // of to the config, which is where the mistake is.
+  const { exec } = fakeExec({ stdout: "MainPID=0\n" });
+  const st = await new Systemctl("system", exec, false).unitState("typo.service");
+  assert.equal(st.loadState, "not-found");
+  assert.equal(st.activeState, "", "no state was reported, so none is invented");
+  assert.equal(st.execMainStartTimestamp, null);
+});
+
+test("a non-numeric ExecMainStatus is absent rather than zero", async () => {
+  const { exec } = fakeExec({ stdout: "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n" });
+  const st = await new Systemctl("system", exec, false).unitState("x.service");
+  assert.equal(st.execMainStatus, null);
+});
+
+test("unitState reads are not elevated", async () => {
+  // Any user may query unit state from the system manager. Keeping this read
+  // unelevated is what lets the sudoers grant stay limited to start and stop.
+  const { exec, calls } = fakeExec({ stdout: SHOW_STOPPED_CLEAN });
+  await new Systemctl("system", exec, true).unitState("strata.service");
+  assert.equal(calls[0].file, "systemctl", "a read must not go through sudo");
+  assert.ok(!calls[0].args.includes("-n"));
+});

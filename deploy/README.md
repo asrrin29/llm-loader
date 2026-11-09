@@ -244,7 +244,8 @@ has no `NOPASSWD: ALL` and no wildcards. Two details fail silently if changed:
   line written as `systemctl start strata.service` does not match, and every engine start
   fails with "sudo: a password is required".
 * Read commands (`systemctl show`) are not elevated, because any user can query unit state.
-  That is what allows the file to stay free of wildcards.
+  That is what allows the file to stay free of wildcards. The check that notices a unit
+  stopped or started on the host is one of these reads, so it needs no new grant.
 
 Check it as the service user, not as root:
 
@@ -306,6 +307,59 @@ msg="engine already resident at startup" engine=strata model=...   # an engine s
 msg="stopping engine" engine=strata reason="swap to <model>" inFlight=0
 msg="engine ready" engine=maya-glm ms=...
 ```
+
+### Checking that a change made on the host is noticed
+
+Stop an engine the loader did not start, and watch the journal:
+
+```sh
+journalctl -u llm-loader -f &
+systemctl stop strata.service
+```
+
+Within one timer interval (30 seconds) the journal shows:
+
+```
+message="strata is inactive/dead (success); it was stopped outside the loader"
+```
+
+An engine killed for memory reads `exit-code (exit status 137)` instead. A unit whose name
+is not in systemd reads `is not-found, not a running service`, which points at the config
+rather than at the engine. A state read that fails is reported once and changes nothing.
+
+Then start it by hand and expect the opposite line:
+
+```
+message="strata was started outside the loader; no model is loaded in it, so nothing was assumed"
+```
+
+If that unit also reports a loaded model, llm-loader uses it. A model it did not load is
+never assumed to be absent.
+
+A stop you made to the home engine is remembered. The loader does not start it again when a
+guest is evicted. It starts again when a model on it is requested, or when **Start engine**
+is pressed on the status page. The page says the home engine "is stopped because you
+stopped it", because an empty machine after your own stop is the intended state.
+
+### Checking the controls
+
+The status page and the running engine's own page both carry **Unload model** and **Stop
+engine** as plain HTML forms. The same actions are available over HTTP:
+
+```sh
+curl -s -X POST localhost:8123/loader/stop | jq
+curl -s -X POST localhost:8123/loader/unload | jq
+curl -s -X POST localhost:8123/loader/start -H 'content-type: application/json' \
+  -d '{"engine":"strata"}' | jq
+```
+
+`unload` releases the model and leaves the process running, so the next load does not pay
+for startup. It is refused for an engine with no `unload_path`, and refused while a request
+is in flight; the response says which. A form post from a browser is answered with a
+redirect to `/loader/status`.
+
+The buttons reach the loader through `/loader/*`, which needs no API key. The page they sit
+on still does.
 
 Check what llm-loader believes, including the memory values it compares when it decides
 whether a switch may start:

@@ -225,3 +225,23 @@
 - action: Engine log failure had two stacked causes: ~ not expanded by Node, and log_path declared twice in the example config (JSON silently kept the placeholder over the real path). Default is now the journal (log_path null); expandHome for leading ~; loadConfig rejects duplicate keys naming the line. Also fixed stripJsonComments collapsing block-comment lines. 118 pass, pushed ceb6f7c
 - next: user redeploys and re-runs the swap; if the engine error now shows '(no journal entries ...)' the service user likely needs the adm group
      M .agent/LOG.md
+
+## 2026-10-30T03:36:26Z
+
+- action: audited all docs and code comments against the new documentation requirements: removed historical derivation from comments, replaced metaphors with plain terms, deleted deploy/systemd/llm-loader.sudoers (16 lines, no non-comment content), corrected two claims that were wrong not stale (set-memory-floors --set only fills gaps; Strata 409 not 401), reframed PLAN.md/docs as dated records, fixed STATE.md path to the deleted file
+- next: redeploy on the host and run deploy/README.md section 5 (Check that it works); if an engine error shows '(no journal entries ...)' add the service user to the adm group
+     M .agent/LOG.md
+
+
+## 2026-11-09T01:55:47Z
+
+- action: external-stop detection and manual controls. reconcile() reads unit state on the existing 30s tick (ActiveState/SubState/Result/ExecMainStatus/ExecMainStartTimestamp, unelevated, so no sudoers change). It reports a stop or a start made outside the loader, once per condition, and adopts an engine a person started. homeStopRequested keeps a hand-stopped home engine stopped until it is requested or started. New POST /loader/unload|stop|start accept JSON or a browser form, answering a form with a 303 to the status page. Plain HTML Unload/Stop forms are injected before </body> of a proxied engine dashboard when it is HTML, uncompressed and under 256KB, with content-length corrected. Two bugs found: README promised the home engine is started again but no code started it; content-encoding was missing from forwarded response headers, corrupting any compressed upstream body. 170 tests pass.
+- next: redeploy, then: systemctl stop strata.service and expect one 'stopped outside the loader' line within 30s; press Unload/Stop on the engine dashboard and on /loader/status; start the home engine again from the page
+    MM .agent/LOG.md
+    MM .agent/STATE.md
+    M  PLAN.md
+    M  README.md
+    M  deploy/README.md
+    M  loader.example.jsonc
+    M  src/http.ts
+    M  src/index.ts
