@@ -21,7 +21,7 @@ import {
   inflateSync,
   gzipSync,
 } from "node:zlib";
-import { debug, warn } from "./log.ts";
+import { debug, info, warn } from "./log.ts";
 
 /** Hop-by-hop headers must not be forwarded (RFC 9110 7.6.1). */
 const HOP_BY_HOP = new Set([
@@ -172,12 +172,7 @@ function encodeBody(body: Buffer, encoding: string): Buffer | null {
  * serves its dashboard compressed or behind a redirect gets no controls, and the
  * only symptom is buttons that are missing.
  */
-export function injectionSkipReason(
-  res: ServerResponse,
-  upRes: IncomingMessage,
-  opts: ProxyOptions,
-): string | null {
-  if (opts.injectHtml === undefined) return null;
+export function injectionSkipReason(res: ServerResponse, upRes: IncomingMessage): string | null {
   if (res.headersSent) return "the response had already started before the engine answered";
   if (!isHtml(upRes.headers["content-type"])) return `content-type is ${upRes.headers["content-type"] ?? "absent"}`;
 
@@ -201,6 +196,37 @@ function normaliseEncoding(value: string | string[] | undefined): string | undef
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim().toLowerCase();
   return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Report a page the loader could not add its controls to, once per address and
+ * reason. A dashboard that fails the same check is requested on every page load,
+ * and repeating the same line would bury the rest of the log.
+ */
+const reportedSkips = new Set<string>();
+
+function reportInjectionSkip(
+  url: string,
+  reason: string,
+  upRes: IncomingMessage,
+): void {
+  const key = `${new URL(url).origin} ${reason}`;
+  if (reportedSkips.has(key)) return;
+  // Bounded so a long-lived process cannot accumulate keys without limit.
+  if (reportedSkips.size >= 64) reportedSkips.clear();
+  reportedSkips.add(key);
+  info("controls not added to engine page", {
+    url,
+    reason,
+    content_type: upRes.headers["content-type"] ?? null,
+    content_encoding: upRes.headers["content-encoding"] ?? null,
+    status: upRes.statusCode ?? null,
+  });
+}
+
+/** Clear the reported-skips memory. Exported for tests. */
+export function resetInjectionSkipReports(): void {
+  reportedSkips.clear();
 }
 
 function buildUpstreamHeaders(req: IncomingMessage, target: URL, opts: ProxyOptions): Record<string, string> {
@@ -280,29 +306,27 @@ export async function proxyHttp(
         // starts the SSE response itself so intermediaries do not time out during
         // a cold load. In that case the body still has to be forwarded - an early
         // return here would silently discard the engine's answer.
-        // Inserting into a page means holding the whole body before sending any
-        // of it, so it is limited to an uncompressed HTML document and to a fixed
-        // number of bytes. A body larger than that is streamed through unchanged.
+        // Inserting into a page means holding the whole body before sending any of
+        // it, so it is limited to an HTML document and to a fixed number of bytes.
         // `content-length` is not required: most servers send HTML chunked, with no
         // declared length at all, and requiring one would skip the pages this is
         // meant for.
-        const skip = injectionSkipReason(res, upRes, opts);
-        const canInject = skip === null;
-        if (skip !== null && opts.injectHtml !== undefined) {
+        // Buffering the body is only ever worth doing when there is a block to
+        // insert, so that is checked first and separately. A response the loader
+        // is not going to edit must be streamed, never buffered: an API answer can
+        // be large and long-lived, and holding it costs the client every byte of
+        // latency between the engine and the browser.
+        const wantsInject = opts.injectHtml !== undefined;
+        const skip = wantsInject ? injectionSkipReason(res, upRes) : null;
+        if (skip !== null) {
           // The controls are absent from the page a person is looking at, and
-          // nothing else in the loader would say why. Logged at debug because it
-          // is expected for some engines, and it is the first thing to read when
-          // the question is "where did my buttons go".
-          debug("controls not added to engine page", {
-            url: target.href,
-            reason: skip,
-            content_type: upRes.headers["content-type"] ?? null,
-            content_encoding: upRes.headers["content-encoding"] ?? null,
-            status: upRes.statusCode ?? null,
-          });
+          // nothing else in the loader would say why. Reported at info, once per
+          // address and reason, because the only symptom is missing buttons and
+          // finding the cause should not require changing the log level.
+          reportInjectionSkip(target.href, skip, upRes);
         }
 
-        if (canInject) {
+        if (wantsInject && skip === null) {
           const encoding = upRes.headers["content-encoding"];
           pipeWithInjection(
             upRes,
@@ -310,6 +334,7 @@ export async function proxyHttp(
             opts.injectHtml!,
             () => resolve(upRes.statusCode ?? 502),
             typeof encoding === "string" ? encoding.trim().toLowerCase() : undefined,
+            target.href,
           );
           upRes.on("error", (err) => {
             warn("upstream stream error", { url: target.href, error: err.message });
@@ -451,6 +476,7 @@ function pipeWithInjection(
   block: string,
   done: () => void,
   encoding?: string,
+  sourceUrl = "",
 ): void {
   const chunks: Buffer[] = [];
   let received = 0;
@@ -478,6 +504,9 @@ function pipeWithInjection(
     }
     if (!streaming) {
       streaming = true;
+      if (block !== "") {
+        reportInjectionSkip(sourceUrl, `the page is larger than ${MAX_INJECT_BYTES} bytes`, upRes);
+      }
       writeHeaders(null);
       for (const c of chunks) res.write(c);
       chunks.length = 0;

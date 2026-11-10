@@ -110,6 +110,12 @@ async function startFixture(
      * opens, as in src/index.ts.
      */
     residentAtBoot?: boolean;
+    /**
+     * Emit keepalive comments while an engine is loading. A streaming request
+     * starts its own response before the engine answers, which is the only state
+     * in which the loader holds headers it can no longer change.
+     */
+    keepaliveCommentS?: number;
   } = {},
 ): Promise<Fixture> {
   const strata = new FakeEngine({ modelLevel: true, modelName: "qwen-test", apiKey: STRATA_KEY, dashboard: true });
@@ -123,7 +129,7 @@ async function startFixture(
       homeEngine: "strata",
       guestIdleEvictS: 600,
       maxWaitS: 0,
-      keepaliveCommentS: 0,
+      keepaliveCommentS: opts.keepaliveCommentS ?? 0,
       readyPollS: 1,
       readyTimeoutS: { strata: 5, maya: 5 },
       requiredMemMb: { strata: 1_000, maya: 1_000 },
@@ -864,26 +870,53 @@ test("the reason a page was not edited is stated, not swallowed", () => {
     headers: { "content-type": "text/html", "content-encoding": "zstd" },
   } as unknown as import("node:http").IncomingMessage;
   const res = { headersSent: false } as unknown as import("node:http").ServerResponse;
-  assert.match(injectionSkipReason(res, upRes, { injectHtml: "x" })!, /zstd/);
+  assert.match(injectionSkipReason(res, upRes)!, /zstd/);
 
   const redirect = {
     statusCode: 302,
     headers: { "content-type": "text/html", location: "/dashboard" },
   } as unknown as import("node:http").IncomingMessage;
-  assert.match(injectionSkipReason(res, redirect, { injectHtml: "x" })!, /302 with Location \/dashboard/);
+  assert.match(injectionSkipReason(res, redirect)!, /302 with Location \/dashboard/);
 
   const asset = {
     statusCode: 200,
     headers: { "content-type": "application/javascript" },
   } as unknown as import("node:http").IncomingMessage;
-  assert.match(injectionSkipReason(res, asset, { injectHtml: "x" })!, /content-type is/);
+  assert.match(injectionSkipReason(res, asset)!, /content-type is/);
 
   // A gzipped page is editable now, so it reports no reason.
   const gzipped = {
     statusCode: 200,
     headers: { "content-type": "text/html", "content-encoding": "gzip" },
   } as unknown as import("node:http").IncomingMessage;
-  assert.equal(injectionSkipReason(res, gzipped, { injectHtml: "x" }), null);
+  assert.equal(injectionSkipReason(res, gzipped), null);
+});
+
+test("a large streamed API answer is not buffered, and does not crash the loader", async () => {
+  // A streaming request starts its own response before the engine answers, so the
+  // loader cannot hold the body back. Feeding it through the injection path used
+  // to call writeHead after the headers were on the wire, which threw and took the
+  // process down.
+  const f = await startFixture({ residentAtBoot: true, keepaliveCommentS: 1 });
+  try {
+    f.strata.chatResponder = (_body, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      // More than the loader is willing to buffer.
+      for (let i = 0; i < 9000; i++) res.write(`data: {"i":${i},"pad":"${"x".repeat(40)}"}\n\n`);
+      res.end();
+    };
+    const res = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "text/event-stream" },
+      body: JSON.stringify({ model: "qwen-test", stream: true, messages: [{ role: "user", content: "x" }] }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.length > 256 * 1024, `the whole stream must arrive, got ${res.body.length}`);
+    assert.ok(res.body.includes("data:"), "the engine's events must survive");
+    assert.ok(!res.body.includes("llm-loader-controls"), "an API answer is not a page to edit");
+  } finally {
+    await f.close();
+  }
 });
 
 test("a non-HTML response is not touched", async () => {
