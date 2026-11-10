@@ -132,6 +132,25 @@ for p in ${ports:-}; do
     printf '\n$ curl -sS -D- -o /dev/null http://127.0.0.1:%s%s\n' "$p" "$ep"
     curl -sS --max-time 5 -D- -o /dev/null "http://127.0.0.1:$p$ep" 2>&1 | head -12
   done
+  # Whether the loader can add its controls to this page. The loader edits an HTML
+  # body that is a document and is decodable; these are the same three facts it
+  # checks, so a "no" here explains missing buttons without reading the source.
+  printf '\n--- can the loader edit the page served at / on %s? ---\n' "$p"
+  hdrs=$(curl -sS --max-time 5 -o /dev/null -D- "http://127.0.0.1:$p/" 2>/dev/null)
+  ctype=$(printf '%s' "$hdrs" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1}/^content-type:/{sub(/^[^:]*: /,"");print;exit}')
+  cenc=$(printf '%s' "$hdrs" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1}/^content-encoding:/{sub(/^[^:]*: /,"");print;exit}')
+  status=$(printf '%s' "$hdrs" | awk 'NR==1{print $2}')
+  printf 'status=%s content-type=%s content-encoding=%s\n' "${status:-none}" "${ctype:-none}" "${cenc:-none}"
+  case " $cenc " in
+    *" "*|*" gzip "*|*" x-gzip "*|*" deflate "*|*" br "*) enc_ok="yes" ;;
+    *) enc_ok="no (loader cannot decode this encoding)" ;;
+  esac
+  # The closing tag is looked for in the decoded body. A compressed page's raw
+  # bytes contain no tags at all, so checking them unanswered would report "no"
+  # for every page that is actually editable.
+  body=$(curl -sS --max-time 5 --compressed "http://127.0.0.1:$p/" 2>/dev/null)
+  case "$body" in *"</body"*|*"</BODY"*|*"</html"*|*"</HTML"*) end_ok="yes" ;; *) end_ok="no (no closing body or html tag)" ;; esac
+  printf 'html=%s decodable=%s has-closing-tag=%s\n' "$(case "$ctype" in text/html*) echo yes ;; *) echo no ;; esac)" "$enc_ok" "$end_ok"
   # Absolute asset references in the served HTML are the thing that breaks prefix mounting.
   printf '\n--- root-relative refs in HTML served at / on %s ---\n' "$p"
   curl -sS --max-time 5 "http://127.0.0.1:$p/" 2>/dev/null \

@@ -24,6 +24,14 @@ test("the tag is matched regardless of case or spacing", () => {
   }
 });
 
+test("a page with no body tag but an html tag still gets the block", () => {
+  // Single-page app templates sometimes omit </body>. The document still ends, so
+  // inserting before </html> is the same act.
+  const page = "<!doctype html><html><head></head><div id=root></div></html>";
+  const out = insertBeforeClosingBody(page, "<b>X</b>")!;
+  assert.ok(out !== undefined && out.includes("<b>X</b></html>"));
+});
+
 test("a page that mentions the tag inside a script still gets the block in the document", () => {
   // The last occurrence is the real end of the document. The first is a string in
   // a script, and inserting there would put the block inside the script.

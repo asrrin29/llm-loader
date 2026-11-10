@@ -3,7 +3,7 @@
 // instead of a mock.
 import http from "node:http";
 import net from "node:net";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { Buffer } from "node:buffer";
 
 export interface FakeEngineOptions {
@@ -130,6 +130,36 @@ export class FakeEngine {
           "content-length": String(gz.length),
         });
         return res.end(gz);
+      }
+
+      // A page sent with brotli, the other encoding a dashboard may use.
+      if (url === "/brotli") {
+        const br = brotliCompressSync(`<!doctype html><body><div id="dash">brotli dashboard</div></body>`);
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "content-encoding": "br",
+          "content-length": String(br.length),
+        });
+        return res.end(br);
+      }
+
+      // A body in an encoding the loader cannot undo. It must reach the browser
+      // as the engine sent it, with nothing added.
+      if (url === "/unknown-encoding") {
+        const body = Buffer.from("not really zstd, just bytes");
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "content-encoding": "zstd",
+          "content-length": String(body.length),
+        });
+        return res.end(body);
+      }
+
+      // A dashboard that answers with a redirect, as a server serving a single-page
+      // app from a subpath may do.
+      if (url === "/redirect") {
+        res.writeHead(302, { location: "/dashboard" });
+        return res.end();
       }
 
       // A page larger than the loader will buffer. Passed through untouched.

@@ -9,6 +9,7 @@ import { Buffer } from "node:buffer";
 import { handleRequest, handleUpgrade } from "../src/http.ts";
 import { Scheduler } from "../src/scheduler.ts";
 import { createAdapter } from "../src/adapters.ts";
+import { injectionSkipReason } from "../src/proxy.ts";
 import type { Systemctl } from "../src/systemd.ts";
 import type { LoaderConfig } from "../src/config.ts";
 import type { MemReader, MemoryProbes } from "../src/mem.ts";
@@ -797,21 +798,92 @@ test("an engine with no model-level unload is offered only Stop engine", async (
   }
 });
 
-test("a compressed or oversized page is returned exactly as the engine sent it", async () => {
+test("an oversized page is returned exactly as the engine sent it", async () => {
   const f = await startFixture({ residentAtBoot: true });
   try {
-    const compressed = await f.request("/compressed");
-    assert.equal(compressed.headers.get("content-encoding"), "gzip", "not decoded on the way through");
-    // The header has to be forwarded. A gzipped body sent without it reaches the
-    // browser as bytes it is not told are compressed.
-    assert.match(compressed.body, /compressed dashboard/, "the body still decodes at the other end");
-
     const big = await f.request("/big");
     assert.ok(big.body.includes("xxx"), "the body still arrives");
     assert.ok(!big.body.includes("llm-loader-controls"), "a page too large to buffer is not edited");
   } finally {
     await f.close();
   }
+});
+
+test("a compressed dashboard still receives the controls", async () => {
+  // A dashboard sent gzipped is the common case for a server that compresses by
+  // default, and it was the reason one engine showed no buttons. The body is
+  // decoded, the block inserted, and the result re-encoded with the same codec.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    for (const path of ["/compressed", "/brotli"]) {
+      const page = await f.request(path);
+      assert.equal(page.status, 200);
+      assert.ok(page.body.includes("llm-loader-controls"), `${path} must carry the controls`);
+      assert.ok(page.body.includes("dashboard"), `${path} must still carry the engine's own page`);
+      const controls = page.body.indexOf("llm-loader-controls");
+      const closing = page.body.lastIndexOf("</body>");
+      assert.ok(controls < closing, `${path}: the block belongs inside the document`);
+    }
+    // The encoding header still describes what is sent.
+    assert.equal((await f.request("/compressed")).headers.get("content-encoding"), "gzip");
+    assert.equal((await f.request("/brotli")).headers.get("content-encoding"), "br");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a body in an encoding the loader cannot undo is passed through as is", async () => {
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const page = await f.request("/unknown-encoding");
+    assert.equal(page.headers.get("content-encoding"), "zstd");
+    assert.ok(!page.body.includes("llm-loader-controls"), "nothing can be inserted into bytes that were not decoded");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a redirect is forwarded, and its reason is reported", async () => {
+  // The page the browser lands on is proxied by its own request, so the controls
+  // are not lost - but the redirect itself carries no document to edit.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const page = await f.request("/redirect", { redirect: "manual" });
+    assert.equal(page.status, 302);
+    assert.equal(page.headers.get("location"), "/dashboard", "the engine's redirect must survive the loader");
+  } finally {
+    await f.close();
+  }
+});
+
+test("the reason a page was not edited is stated, not swallowed", () => {
+  // An engine that gets no controls is otherwise invisible in the logs, and
+  // "where did my buttons go" has no answer.
+  const upRes = {
+    statusCode: 200,
+    headers: { "content-type": "text/html", "content-encoding": "zstd" },
+  } as unknown as import("node:http").IncomingMessage;
+  const res = { headersSent: false } as unknown as import("node:http").ServerResponse;
+  assert.match(injectionSkipReason(res, upRes, { injectHtml: "x" })!, /zstd/);
+
+  const redirect = {
+    statusCode: 302,
+    headers: { "content-type": "text/html", location: "/dashboard" },
+  } as unknown as import("node:http").IncomingMessage;
+  assert.match(injectionSkipReason(res, redirect, { injectHtml: "x" })!, /302 with Location \/dashboard/);
+
+  const asset = {
+    statusCode: 200,
+    headers: { "content-type": "application/javascript" },
+  } as unknown as import("node:http").IncomingMessage;
+  assert.match(injectionSkipReason(res, asset, { injectHtml: "x" })!, /content-type is/);
+
+  // A gzipped page is editable now, so it reports no reason.
+  const gzipped = {
+    statusCode: 200,
+    headers: { "content-type": "text/html", "content-encoding": "gzip" },
+  } as unknown as import("node:http").IncomingMessage;
+  assert.equal(injectionSkipReason(res, gzipped, { injectHtml: "x" }), null);
 });
 
 test("a non-HTML response is not touched", async () => {

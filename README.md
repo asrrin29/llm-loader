@@ -88,8 +88,12 @@ running.
 The buttons are HTML forms. They carry no script and no style, so an engine's own
 Content-Security-Policy does not block them. The third is a GET form rather than a link,
 so it looks like the other two without bringing a stylesheet with it. A page is only
-edited when it is HTML, is not compressed, and is small enough to hold in memory; anything
-else is passed through unchanged. A page with no closing body tag is left alone.
+edited when it is an HTML document and small enough to hold in memory. A page sent
+compressed is decoded, edited, and re-encoded with the same algorithm, so an engine that
+compresses by default still gets the buttons. A page in an encoding the loader cannot
+decode, or one with no closing body or html tag, is passed through unchanged. When a page
+is not edited, the reason is logged at debug level:
+`journalctl -u llm-loader | grep "controls not added"` names it.
 
 Unloading and stopping are different. Unload asks the engine to release the model and
 keeps the process running, so loading it again does not pay for startup. Stop takes the

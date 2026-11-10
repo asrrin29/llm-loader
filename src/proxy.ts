@@ -13,6 +13,14 @@ import type { ServerResponse } from "node:http";
 import net from "node:net";
 import type { Socket } from "node:net";
 import { Buffer } from "node:buffer";
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  deflateSync,
+  gunzipSync,
+  inflateSync,
+  gzipSync,
+} from "node:zlib";
 import { debug, warn } from "./log.ts";
 
 /** Hop-by-hop headers must not be forwarded (RFC 9110 7.6.1). */
@@ -103,18 +111,96 @@ export function controlForms(supportsUnload: boolean): string {
 }
 
 /**
- * Insert `block` immediately before the closing body tag, matched
- * case-insensitively. Returns null when there is no such tag, which means the
- * page is not a document the loader should add anything to.
+ * Insert `block` at the end of an HTML document, matched case-insensitively.
  *
- * The last occurrence is used: a page that mentions `</body>` inside a script or
- * a string should still receive the controls in the real document.
+ * `</body>` is preferred. A page without one but with `</html>` still ends a
+ * document, and inserting there is the same act; some single-page app templates
+ * omit the body tag. A page with neither is a fragment, an error page, or a
+ * truncated response, and nothing is added to it: the loader would be inventing
+ * structure the engine did not send.
+ *
+ * The last occurrence is used: a page that mentions the tag inside a script or a
+ * string should still receive the controls in the real document.
  */
 export function insertBeforeClosingBody(html: string, block: string): string | null {
-  const all = [...html.matchAll(/<\/body\s*>/gi)];
-  if (all.length === 0) return null;
-  const last = all[all.length - 1];
-  return html.slice(0, last.index) + block + html.slice(last.index);
+  for (const pattern of [/<\/body\s*>/gi, /<\/html\s*>/gi]) {
+    const all = [...html.matchAll(pattern)];
+    if (all.length === 0) continue;
+    const last = all[all.length - 1];
+    return html.slice(0, last.index) + block + html.slice(last.index);
+  }
+  return null;
+}
+
+/**
+ * Content encodings the loader can undo. A body in any other encoding, or one it
+ * fails to decode, is passed through untouched.
+ */
+const DECODABLE = new Set(["gzip", "x-gzip", "deflate", "br"]);
+
+function decodeBody(body: Buffer, encoding: string): Buffer | null {
+  // maxOutputLength bounds the decompressed size, so a small compressed body
+  // cannot expand into an unbounded allocation.
+  const limit = { maxOutputLength: MAX_INJECT_BYTES };
+  try {
+    if (encoding === "gzip" || encoding === "x-gzip") return gunzipSync(body, limit);
+    if (encoding === "deflate") return inflateSync(body, limit);
+    if (encoding === "br") return brotliDecompressSync(body, limit);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function encodeBody(body: Buffer, encoding: string): Buffer | null {
+  if (encoding === "") return body;
+  try {
+    if (encoding === "gzip" || encoding === "x-gzip") return gzipSync(body);
+    if (encoding === "deflate") return deflateSync(body);
+    if (encoding === "br") return brotliCompressSync(body);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Decide whether an upstream body may be edited, and say why not.
+ *
+ * Returning null means the loader may insert its controls. Any other value is the
+ * reason it will not, which is reported rather than swallowed: an engine that
+ * serves its dashboard compressed or behind a redirect gets no controls, and the
+ * only symptom is buttons that are missing.
+ */
+export function injectionSkipReason(
+  res: ServerResponse,
+  upRes: IncomingMessage,
+  opts: ProxyOptions,
+): string | null {
+  if (opts.injectHtml === undefined) return null;
+  if (res.headersSent) return "the response had already started before the engine answered";
+  if (!isHtml(upRes.headers["content-type"])) return `content-type is ${upRes.headers["content-type"] ?? "absent"}`;
+
+  const status = upRes.statusCode ?? 0;
+  if (status >= 300 && status < 400) {
+    // A redirect carries no document to edit. A relative Location is not a
+    // problem: the browser asks again through the loader, and that request is
+    // where the controls get added.
+    return `the engine answered ${status} with Location ${upRes.headers["location"] ?? "(absent)"}`;
+  }
+  if (status === 204 || status === 304) return `the engine answered ${status} with no body`;
+
+  const encoding = normaliseEncoding(upRes.headers["content-encoding"]);
+  if (encoding !== undefined && !DECODABLE.has(encoding)) return `content-encoding "${encoding}" cannot be decoded`;
+  return null;
+}
+
+/** The response's content encoding, or undefined when the body is not encoded. */
+function normaliseEncoding(value: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed === "" ? undefined : trimmed;
 }
 
 function buildUpstreamHeaders(req: IncomingMessage, target: URL, opts: ProxyOptions): Record<string, string> {
@@ -200,14 +286,31 @@ export async function proxyHttp(
         // `content-length` is not required: most servers send HTML chunked, with no
         // declared length at all, and requiring one would skip the pages this is
         // meant for.
-        const canInject =
-          opts.injectHtml !== undefined &&
-          !res.headersSent &&
-          isHtml(upRes.headers["content-type"]) &&
-          upRes.headers["content-encoding"] === undefined;
+        const skip = injectionSkipReason(res, upRes, opts);
+        const canInject = skip === null;
+        if (skip !== null && opts.injectHtml !== undefined) {
+          // The controls are absent from the page a person is looking at, and
+          // nothing else in the loader would say why. Logged at debug because it
+          // is expected for some engines, and it is the first thing to read when
+          // the question is "where did my buttons go".
+          debug("controls not added to engine page", {
+            url: target.href,
+            reason: skip,
+            content_type: upRes.headers["content-type"] ?? null,
+            content_encoding: upRes.headers["content-encoding"] ?? null,
+            status: upRes.statusCode ?? null,
+          });
+        }
 
         if (canInject) {
-          pipeWithInjection(upRes, res, opts.injectHtml!, () => resolve(upRes.statusCode ?? 502));
+          const encoding = upRes.headers["content-encoding"];
+          pipeWithInjection(
+            upRes,
+            res,
+            opts.injectHtml!,
+            () => resolve(upRes.statusCode ?? 502),
+            typeof encoding === "string" ? encoding.trim().toLowerCase() : undefined,
+          );
           upRes.on("error", (err) => {
             warn("upstream stream error", { url: target.href, error: err.message });
             resolve(-1);
@@ -347,6 +450,7 @@ function pipeWithInjection(
   res: ServerResponse,
   block: string,
   done: () => void,
+  encoding?: string,
 ): void {
   const chunks: Buffer[] = [];
   let received = 0;
@@ -381,25 +485,48 @@ function pipeWithInjection(
     res.write(chunk);
   });
 
+  const sendUnchanged = (): void => {
+    const body = Buffer.concat(chunks);
+    writeHeaders(body.length);
+    res.end(body);
+    done();
+  };
+
   upRes.on("end", () => {
     if (streaming) {
       res.end();
       done();
       return;
     }
-    const body = Buffer.concat(chunks);
-    const text = body.toString("utf8");
+    const raw = Buffer.concat(chunks);
+
+    // An encoded body is decoded so the block can be inserted, then re-encoded
+    // with the same codec. The bytes the browser receives differ from the
+    // engine's, and that is allowed: content-encoding describes a transfer
+    // encoding, not the document, and the header naming it is forwarded either
+    // way. If the body cannot be decoded or re-encoded, the engine's bytes go out
+    // untouched and no block is inserted.
+    const encoded = encoding !== undefined && encoding !== "";
+    const text = encoded ? decodeBody(raw, encoding!)?.toString("utf8") : raw.toString("utf8");
+    if (text === undefined || text === null) {
+      warn("could not decode engine page", { encoding, bytes: raw.length });
+      sendUnchanged();
+      return;
+    }
+
     const injected = insertBeforeClosingBody(text, block);
     if (injected === null) {
       // Not a document the loader can add anything to. Sent unchanged.
-      writeHeaders(body.length);
-      res.end(body);
-      done();
+      sendUnchanged();
       return;
     }
-    const out = Buffer.from(injected, "utf8");
-    writeHeaders(out.length);
-    res.end(out);
+    const bytes = encodeBody(Buffer.from(injected, "utf8"), encoding ?? "");
+    if (bytes === null) {
+      sendUnchanged();
+      return;
+    }
+    writeHeaders(bytes.length);
+    res.end(bytes);
     done();
   });
 }
