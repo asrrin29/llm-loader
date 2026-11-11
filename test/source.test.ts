@@ -55,3 +55,35 @@ test("every module in src/ is reachable from the entrypoint", () => {
   const orphans = files.filter((f) => !seen.has(f));
   assert.deepEqual(orphans, [], "unreachable modules are dead code or a missing wiring");
 });
+
+test("the loader unit allows enough memory for the accepted request body", () => {
+  // A request body is read, decoded, parsed and re-encoded, so it costs several
+  // times its own size at once. The accepted size lives in src/proxy.ts and the
+  // memory limit lives in the unit. One moving without the other gives a service
+  // killed by systemd on a request that was supposed to be allowed.
+  const proxy = readFileSync(new URL("src/proxy.ts", ROOT).pathname, "utf8");
+  const unit = readFileSync(new URL("deploy/systemd/llm-loader.service", ROOT).pathname, "utf8");
+
+  const bodyMatch = proxy.match(/MAX_REQUEST_BODY_BYTES = ([\d_ *]+);/);
+  const maxMatch = unit.match(/^MemoryMax=(\d+)([KMGT]?)B?$/m);
+  assert.ok(bodyMatch, "the request body limit must be a readable literal in src/proxy.ts");
+  assert.ok(maxMatch, "the loader unit must declare MemoryMax");
+
+  // The literal is a product such as `100 * 1024 * 1024`.
+  const bodyBytes = bodyMatch[1]
+    .split("*")
+    .map((part) => Number(part.trim().replace(/_/g, "")))
+    .reduce((total, factor) => total * factor, 1);
+  assert.ok(Number.isFinite(bodyBytes) && bodyBytes > 0, "the request body limit must evaluate");
+
+  // systemd reads these suffixes as binary multiples.
+  const scale = { "": 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3 }[maxMatch[2]] ?? 1;
+  const memoryMax = Number(maxMatch[1]) * scale;
+
+  // Five times was measured, not estimated: a 95 MB body reached about 460 MB of
+  // RSS above the process baseline.
+  assert.ok(
+    memoryMax >= bodyBytes * 5,
+    `MemoryMax=${memoryMax} must cover a ${bodyBytes} byte request at its measured peak (5x)`,
+  );
+});

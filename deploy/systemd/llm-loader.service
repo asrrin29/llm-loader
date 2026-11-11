@@ -72,11 +72,15 @@ RestartSec=10
 # Drain + engine teardown can legitimately take minutes.
 TimeoutStopSec=240
 
-# The loader itself is a small HTTP proxy. Bounding its memory keeps a runaway
-# loader from competing with the engines for the resource the whole design is
-# about.
-MemoryHigh=256M
-MemoryMax=384M
+# The loader is a small HTTP proxy, but it reads a request body in full before
+# forwarding it, so a request costs more than its own size: the bytes, a decoded
+# string, the parsed object, and the re-encoded body exist at once. A request at
+# the 100 MB limit was measured at about five times its size in RSS. These limits
+# sit above that measurement, so a request at the limit completes instead of being
+# killed here. If the request limit in src/proxy.ts changes, these have to change
+# with it: the 413 refusal bounds the body, and these bound the process.
+MemoryHigh=768M
+MemoryMax=1G
 
 # --- sandboxing (nothing here may remove the ability to sudo) -----------------
 NoNewPrivileges=no

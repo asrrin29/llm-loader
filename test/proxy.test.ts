@@ -2,8 +2,48 @@
 // into, and where the insertion goes.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { PassThrough } from "node:stream";
+import type { IncomingMessage } from "node:http";
 
-import { insertBeforeClosingBody, controlForms } from "../src/proxy.ts";
+import {
+  insertBeforeClosingBody,
+  controlForms,
+  readJsonBody,
+  MAX_REQUEST_BODY_BYTES,
+  RequestBodyTooLargeError,
+} from "../src/proxy.ts";
+
+test("a request body over the limit is refused, and names the limit", async () => {
+  const body = JSON.stringify({ model: "m", prompt: "x".repeat(4096) });
+  const req = makeRequest(body);
+  await assert.rejects(
+    () => readJsonBody(req, 1024),
+    (err: unknown) =>
+      err instanceof RequestBodyTooLargeError &&
+      err.maxBytes === 1024 &&
+      /exceeds 1024 bytes/.test((err as Error).message),
+  );
+});
+
+test("a request body under the limit is read whole", async () => {
+  const text = "x".repeat(50_000);
+  const req = makeRequest(JSON.stringify({ model: "m", prompt: text }));
+  const parsed = (await readJsonBody(req)) as { prompt: string };
+  assert.equal(parsed.prompt.length, 50_000);
+});
+
+test("the accepted request body limit is 100 MB", () => {
+  // A large-context prompt is ordinary use here. The limit is a memory bound, not
+  // a statement about what an engine can hold.
+  assert.equal(MAX_REQUEST_BODY_BYTES, 100 * 1024 * 1024);
+});
+
+function makeRequest(body: string): IncomingMessage {
+  const req = new PassThrough() as unknown as IncomingMessage;
+  // readBodyText iterates the request; a PassThrough is the same shape.
+  (req as unknown as PassThrough).end(body);
+  return req;
+}
 
 test("the block goes before the closing body tag", () => {
   const out = insertBeforeClosingBody("<html><body><p>hi</p></body></html>", "<b>X</b>");

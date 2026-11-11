@@ -9,7 +9,7 @@ import { Buffer } from "node:buffer";
 import { handleRequest, handleUpgrade } from "../src/http.ts";
 import { Scheduler } from "../src/scheduler.ts";
 import { createAdapter } from "../src/adapters.ts";
-import { injectionSkipReason } from "../src/proxy.ts";
+import { injectionSkipReason, MAX_REQUEST_BODY_BYTES } from "../src/proxy.ts";
 import type { Systemctl } from "../src/systemd.ts";
 import type { LoaderConfig } from "../src/config.ts";
 import type { MemReader, MemoryProbes } from "../src/mem.ts";
@@ -914,6 +914,49 @@ test("a large streamed API answer is not buffered, and does not crash the loader
     assert.ok(res.body.length > 256 * 1024, `the whole stream must arrive, got ${res.body.length}`);
     assert.ok(res.body.includes("data:"), "the engine's events must survive");
     assert.ok(!res.body.includes("llm-loader-controls"), "an API answer is not a page to edit");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a prompt larger than 1 MB is accepted", async () => {
+  // A large context is ordinary use. The loader used to refuse anything over 1 MB,
+  // which cut off a prompt the engine could have answered.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const prompt = "the quick brown fox jumps over the lazy dog. ".repeat(60_000); // ~2.5 MB
+    assert.ok(prompt.length > 1024 * 1024, "the test must exceed the old limit");
+    const res = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [{ role: "user", content: prompt }] }),
+    });
+    assert.equal(res.status, 200, `a large prompt must be forwarded, got ${res.status}: ${res.body.slice(0, 200)}`);
+    // The engine received the whole prompt, not a truncated one.
+    const seen = f.strata.seen.filter((r) => r.url === "/v1/chat/completions").pop();
+    const sent = seen?.body as { messages: Array<{ content: string }> };
+    assert.equal(sent.messages[0].content.length, prompt.length, "the prompt must arrive intact");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a request body over the limit is refused with 413, not a parse error", async () => {
+  // Over the limit and unparseable are different faults. The caller fixes one by
+  // sending less and the other by sending valid JSON.
+  const f = await startFixture({ residentAtBoot: true });
+  try {
+    const prompt = "x".repeat(MAX_REQUEST_BODY_BYTES + 1024);
+    const res = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [{ role: "user", content: prompt }] }),
+    });
+    assert.equal(res.status, 413);
+    const err = JSON.parse(res.body).error;
+    assert.match(err.message, /request body exceeds \d+ bytes/, "the message must name the limit");
+    assert.equal(err.code, "request_body_too_large");
+    assert.equal(err.type, "invalid_request_error");
   } finally {
     await f.close();
   }

@@ -78,6 +78,18 @@ can reach the port. `/v1/chat/completions` and the engine dashboards always requ
 `/` belongs to the engine that is running, so it is not a fixed address for llm-loader's
 own page. It changes with the loaded engine, and it requires a key. Use `/loader/status`.
 
+## Request size
+
+A request body is read in full before it is forwarded, because the model name inside it
+has to be rewritten. Bodies up to 100 MB are accepted. A larger one is answered with `413`
+and `request_body_too_large`, which names the limit it exceeded. A request at the limit
+uses about five times its own size in memory while it is parsed and re-encoded, so the
+limit is a memory bound rather than a statement about what an engine can hold.
+
+Raising the limit means raising `MemoryMax` in `deploy/systemd/llm-loader.service` with
+it, or systemd kills the service on a request the loader meant to accept. A test compares
+the two.
+
 ## Controls on the page you are looking at
 
 While an engine is running, llm-loader adds three buttons to that engine's own web page:

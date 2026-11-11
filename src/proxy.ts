@@ -560,7 +560,35 @@ function pipeWithInjection(
   });
 }
 
-export async function readJsonBody(req: IncomingMessage, maxBytes = 1 << 20): Promise<unknown> {
+/**
+ * Largest request body the loader will accept.
+ *
+ * The loader reads a request body in full before forwarding it, because it has to
+ * parse the JSON and rewrite the model name. A request costs more than its own
+ * size at once: the received bytes, the decoded string, the parsed object, and the
+ * re-encoded body. A 95 MB body was measured at about 460 MB of RSS above the
+ * process baseline. The limit bounds that, and does not describe a model's
+ * context: what an engine can hold is set by its own configuration.
+ *
+ * deploy/systemd/llm-loader.service has to allow the process this much room. A
+ * test in test/source.test.ts compares the two so they cannot drift apart.
+ */
+export const MAX_REQUEST_BODY_BYTES = 100 * 1024 * 1024;
+
+/** A request body over MAX_REQUEST_BODY_BYTES. Carries the limit it exceeded. */
+export class RequestBodyTooLargeError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super(`request body exceeds ${maxBytes} bytes`);
+    this.name = "RequestBodyTooLargeError";
+    this.maxBytes = maxBytes;
+  }
+}
+
+export async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_REQUEST_BODY_BYTES,
+): Promise<unknown> {
   const text = await readBodyText(req, maxBytes);
   return text ? JSON.parse(text) : {};
 }
@@ -573,7 +601,10 @@ export async function readJsonBody(req: IncomingMessage, maxBytes = 1 << 20): Pr
  * arrive at the same endpoints, so both are parsed here; an empty body is an
  * object with no keys either way.
  */
-export async function readFormOrJsonBody(req: IncomingMessage, maxBytes = 1 << 20): Promise<Record<string, string>> {
+export async function readFormOrJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_REQUEST_BODY_BYTES,
+): Promise<Record<string, string>> {
   const text = await readBodyText(req, maxBytes);
   if (!text) return {};
   const type = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
@@ -597,7 +628,7 @@ async function readBodyText(req: IncomingMessage, maxBytes: number): Promise<str
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > maxBytes) throw new Error(`request body exceeds ${maxBytes} bytes`);
+    if (size > maxBytes) throw new RequestBodyTooLargeError(maxBytes);
     chunks.push(chunk as Buffer);
   }
   return Buffer.concat(chunks).toString("utf8").trim();

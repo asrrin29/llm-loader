@@ -21,7 +21,7 @@ contradicts the tree or the running service, trust the tree and correct the line
 Test counts are deliberately not written here: they went stale the day they were recorded.
 
 ## Next Best Action
-- on the host: redeploy, then confirm which case it was by running tools/probe-host.sh with maya running, or journalctl -u llm-loader | grep 'controls not added' while loading maya; if the reason is a 3xx with an absolute Location, the fix is different and needs a decision about following redirects
+- the maya buttons are STILL unexplained and are a separate issue from the crash: after the user redeploys, run journalctl -u llm-loader | grep 'controls not added' while loading maya. If the reason is a 3xx with an absolute Location, following redirects is a decision to put to the user, not make silently
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to

@@ -18,6 +18,7 @@ import {
   proxyWebSocket,
   upstreamUrl,
   readJsonBody,
+  RequestBodyTooLargeError,
   readFormOrJsonBody,
   controlForms,
 } from "./proxy.ts";
@@ -313,6 +314,21 @@ async function handleChatCompletion(
   try {
     body = await readJsonBody(req);
   } catch (err) {
+    // A body over the limit is a different fault from a body that cannot be
+    // parsed, and the caller needs to know which: one is fixed by sending less,
+    // the other by sending valid JSON. 413 names the limit it exceeded.
+    if (err instanceof RequestBodyTooLargeError) {
+      // `type` is the OpenAI category a client library switches on; `code` names
+      // this specific limit. Both follow the shape used for other loader errors.
+      json(res, 413, {
+        error: {
+          message: `request body exceeds ${err.maxBytes} bytes`,
+          type: "invalid_request_error",
+          code: "request_body_too_large",
+        },
+      });
+      return;
+    }
     json(res, 400, errorBody(`could not read request body: ${(err as Error).message}`));
     return;
   }
