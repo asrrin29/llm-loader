@@ -90,6 +90,21 @@ test("stripJsonComments keeps escaped quotes inside strings", () => {
   assert.equal(parsed.a, 'quote " then // not a comment');
 });
 
+test("the engine idle timeout is configurable, and 0 turns the timer off", () => {
+  const withValue = baseConfig();
+  (withValue.policy as Record<string, unknown>).engine_idle_timeout_s = 30;
+  assert.equal(validateConfig(withValue).policy.engineIdleTimeoutS, 30);
+
+  const off = baseConfig();
+  (off.policy as Record<string, unknown>).engine_idle_timeout_s = 0;
+  assert.equal(validateConfig(off).policy.engineIdleTimeoutS, 0, "0 is a valid value, not a missing one");
+
+  assert.throws(
+    () => validateConfig({ ...baseConfig(), policy: { engine_idle_timeout_s: "soon" } }),
+    /policy\.engine_idle_timeout_s/,
+  );
+});
+
 test("a valid config parses and applies documented defaults", () => {
   const cfg = validateConfig(baseConfig());
   assert.equal(cfg.listen.port, 8123);
@@ -98,6 +113,7 @@ test("a valid config parses and applies documented defaults", () => {
   assert.equal(cfg.policy.reclaimTimeoutS, 120, "default reclaim timeout");
   assert.equal(cfg.policy.startRetries, 1, "default start retries");
   assert.equal(cfg.policy.keepaliveCommentS, 15, "default keepalive");
+  assert.equal(cfg.policy.engineIdleTimeoutS, 900, "default engine idle timeout");
   assert.equal(cfg.engines.length, 2);
   assert.equal(cfg.engines[1].loadPath, null, "maya has no load hook");
   assert.equal(cfg.models[0].contextLength, 262144);
@@ -107,6 +123,44 @@ test("the shipped example config is itself valid", async () => {
   const cfg = await loadConfig(new URL("../loader.example.jsonc", import.meta.url).pathname);
   assert.ok(cfg.engines.length >= 2, "example declares engines");
   assert.ok(cfg.models.length >= 2, "example declares models");
+});
+
+test("the example config does not contradict the documented defaults", async () => {
+  // The example is the documentation for policy values. When a default in
+  // src/config.ts changes and the example is not updated, the file tells a reader
+  // a number the loader will not use. Only values the example states are compared,
+  // so an example may still omit an optional field.
+  const examplePath = new URL("../loader.example.jsonc", import.meta.url).pathname;
+  const shipped = await loadConfig(examplePath);
+  const bare = validateConfig({
+    listen: { host: "127.0.0.1", port: 8123 },
+    engines: [
+      {
+        name: "e",
+        unit: "e.service",
+        base_url: "http://127.0.0.1:9001",
+        health: { state_url: "/health", models_url: "/v1/models", ready_when: "reachable" },
+      },
+    ],
+    models: [{ id: "m", engine: "e", upstream_model: "m" }],
+  });
+
+  const scalars = [
+    "guestIdleEvictS",
+    "maxWaitS",
+    "keepaliveCommentS",
+    "readyPollS",
+    "reclaimTimeoutS",
+    "engineIdleTimeoutS",
+    "startRetries",
+  ] as const;
+  for (const key of scalars) {
+    assert.equal(
+      shipped.policy[key],
+      bare.policy[key],
+      `${examplePath} states a different ${key} than the default in src/config.ts`,
+    );
+  }
 });
 
 test("engine on the loader's own port is rejected with an actionable message", () => {

@@ -72,6 +72,21 @@ export interface ProxyOptions {
    * to touch the body at all.
    */
   injectHtml?: string;
+  /**
+   * Maximum time the upstream may go without sending or receiving anything before
+   * the request is given up on. This is an inactivity timer, not a total
+   * deadline: a stream that keeps producing bytes is never cut, however long it
+   * runs. Without it an engine that accepts a request and then stops producing
+   * output holds the loader's request open indefinitely. An open request holds
+   * its engine, so no other engine can be started. 0 disables the timer.
+   */
+  idleTimeoutMs?: number;
+  /**
+   * Called when the upstream request is given up on, saying why. The proxy cannot
+   * report this itself: the client needs an error body, and one proxy serves both
+   * API traffic and engine dashboards. The caller decides what the client sees.
+   */
+  onUpstreamFailure?: (reason: "idle_timeout" | "error") => void;
 }
 
 /**
@@ -292,6 +307,31 @@ export async function proxyHttp(
   const headers = buildUpstreamHeaders(req, target, opts);
 
   return new Promise((resolve) => {
+
+    // The engine's socket carries an inactivity timer, not a total deadline. It
+    // measures time since the last activity on the connection, so an engine that
+    // keeps producing output is never cut however long it runs, and only silence
+    // ends the request. The callback destroys the socket itself, which is why the
+    // reason can be recorded here instead of inferred from the failure.
+    // A non-finite value must not arm the timer: setTimeout treats NaN as 0 and
+    // would cut every request immediately.
+    const idleMs = Number.isFinite(opts.idleTimeoutMs) ? (opts.idleTimeoutMs as number) : 0;
+    let idleFired = false;
+
+    // Destroying the socket ends the response stream as well as the request, so an
+    // engine that went quiet mid-answer is reported here rather than by the
+    // response's own error event. Both mean the same thing and must be reported
+    // the same way: "the engine stopped responding" and "the engine is
+    // unreachable" are different problems for the reader to act on.
+    const reportIdle = (): void => {
+      warn("engine stopped responding", { url: target.href, idleTimeoutMs: idleMs });
+      if (!res.headersSent) {
+        res.writeHead(504, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "the engine stopped responding", type: "loader_error" } }));
+      }
+      opts.onUpstreamFailure?.("idle_timeout");
+    };
+
     const upstream = httpRequest(
       {
         protocol: target.protocol,
@@ -337,7 +377,8 @@ export async function proxyHttp(
             target.href,
           );
           upRes.on("error", (err) => {
-            warn("upstream stream error", { url: target.href, error: err.message });
+            if (idleFired) reportIdle();
+            else warn("upstream stream error", { url: target.href, error: err.message });
             resolve(-1);
           });
           return;
@@ -354,19 +395,33 @@ export async function proxyHttp(
         upRes.pipe(res);
         upRes.on("end", () => resolve(upRes.statusCode ?? 502));
         upRes.on("error", (err) => {
-          warn("upstream stream error", { url: target.href, error: err.message });
+          if (idleFired) reportIdle();
+          else warn("upstream stream error", { url: target.href, error: err.message });
           resolve(-1);
         });
       },
     );
 
+    if (idleMs > 0) {
+      upstream.setTimeout(idleMs, () => {
+        idleFired = true;
+        upstream.destroy();
+      });
+    }
+
     upstream.on("error", (err) => {
+      if (idleFired) {
+        reportIdle();
+        resolve(-1);
+        return;
+      }
       // Client gone, or engine not listening. Both are expected; neither is a crash.
       debug("upstream request failed", { url: target.href, error: err.message });
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: `upstream unreachable: ${err.message}` } }));
       }
+      opts.onUpstreamFailure?.("error");
       resolve(-1);
     });
 

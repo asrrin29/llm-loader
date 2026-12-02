@@ -116,6 +116,12 @@ async function startFixture(
      * in which the loader holds headers it can no longer change.
      */
     keepaliveCommentS?: number;
+    /**
+     * Seconds an engine may go silent before its request is given up on. The
+     * production default is used unless a test overrides it, so the fixture
+     * stays representative and no existing test is affected.
+     */
+    engineIdleTimeoutS?: number;
   } = {},
 ): Promise<Fixture> {
   const strata = new FakeEngine({ modelLevel: true, modelName: "qwen-test", apiKey: STRATA_KEY, dashboard: true });
@@ -134,6 +140,7 @@ async function startFixture(
       readyTimeoutS: { strata: 5, maya: 5 },
       requiredMemMb: { strata: 1_000, maya: 1_000 },
       reclaimTimeoutS: 5,
+      engineIdleTimeoutS: opts.engineIdleTimeoutS ?? 900,
       startRetries: 0,
     },
     engines: [
@@ -366,6 +373,170 @@ test("swap: a request for another model stops the resident engine first", async 
     assert.equal(f.scheduler.status().resident, "maya");
     assert.equal(f.units.strata.stopped, 1, "the outgoing engine was stopped");
     assert.equal(f.maya.chatCalls, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an engine that goes silent releases its request, and a later swap works", async () => {
+  // The bug this exists for: a request the engine never finishes holds the engine
+  // forever. Every later request for a different model is then refused with
+  // "N request(s) still in flight", and the operator sees a count with no way to
+  // end the request behind it.
+  const f = await startFixture({ engineIdleTimeoutS: 1 });
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [] }),
+    });
+    assert.equal(f.scheduler.status().resident, "strata");
+
+    // The engine accepts the request and answers nothing.
+    f.strata.chatResponder = () => {};
+    const stuck = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [] }),
+    });
+    assert.equal(stuck.status, 504, "the client is told the engine went quiet");
+    assert.match(stuck.body, /stopped responding/);
+
+    // The request is gone, so the engine is no longer held.
+    assert.equal(f.scheduler.status().engines.find((e) => e.name === "strata")!.inFlight, 0);
+
+    // The swap that was blocked now succeeds.
+    f.strata.chatResponder = null;
+    const swap = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek", messages: [] }),
+    });
+    assert.equal(swap.status, 200);
+    assert.equal(f.scheduler.status().resident, "maya");
+    assert.equal(f.units.strata.stopped, 1, "the outgoing engine was stopped");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a stream that keeps producing is never cut by the idle timeout", async () => {
+  // The other half of the rule: the timer measures silence, not duration. A long
+  // generation that keeps sending must survive a timeout far shorter than the
+  // generation, or the loader would break the answers it exists to serve.
+  const f = await startFixture({ engineIdleTimeoutS: 1 });
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [] }),
+    });
+
+    let ticks = 0;
+    f.strata.chatResponder = (_body, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      // A chunk every 400ms for ~4s: longer than the 1s idle timeout, but never
+      // silent for as long as the timeout.
+      const timer = setInterval(() => {
+        res.write(`data: {"tick":${++ticks}}\n\n`);
+        if (ticks >= 10) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 400);
+    };
+
+    const res = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", stream: true, messages: [] }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(ticks >= 10, `the stream ran to completion past the idle timeout (got ${ticks} chunks)`);
+    assert.match(res.body, /"tick":10/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an in-flight request is named, not just counted", async () => {
+  // A count tells an operator something is wrong. An id, a model and an age tell
+  // them which request and how long, which is what makes the thing endable.
+  const f = await startFixture();
+  try {
+    f.strata.chatResponder = () => {};
+    // The client is still waiting, so the fixture must not be closed under it.
+    const ctrl = new AbortController();
+    const pending = fetch(`http://127.0.0.1:${f.loaderPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen", messages: [] }),
+      signal: ctrl.signal,
+    }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 500));
+
+    const strata = f.scheduler.status().engines.find((e) => e.name === "strata")!;
+    assert.equal(strata.inFlight, 1);
+    assert.equal(strata.requests.length, 1);
+    const [req] = strata.requests;
+    assert.ok(/^[a-z0-9]{6,}$/.test(req.id), `request id is the loader's own: ${req.id}`);
+    assert.equal(req.requested, "qwen", "the alias the client sent");
+    assert.equal(req.model, "qwen-test", "the model it resolved to");
+    assert.ok(req.seconds >= 0 && req.seconds < 30, `age is reported in seconds: ${req.seconds}`);
+
+    // The status page has to show it, or the information stops at the JSON.
+    const page = await f.request("/loader/status");
+    assert.equal(page.status, 200);
+    assert.match(page.body, /1 request in flight/);
+    assert.match(page.body, new RegExp(req.id), "the request can be identified on the page");
+    assert.match(page.body, /qwen/, "the name the client used appears on the page");
+
+    ctrl.abort();
+    await pending;
+  } finally {
+    await f.close();
+  }
+});
+
+test("a stream that stalls mid-generation is released and reported", async () => {
+  // The realistic version of the fault: the engine starts answering, then goes
+  // quiet. Headers are already on the wire, so the client cannot be handed an
+  // error - the truncated stream is the signal. The loader still has to release
+  // the request, report it, and let the next swap happen.
+  const f = await startFixture({ engineIdleTimeoutS: 1 });
+  try {
+    await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", messages: [] }),
+    });
+
+    f.strata.chatResponder = (_body, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"partial":true}\n\n');
+      // Then nothing: the response is never ended.
+    };
+
+    const stalled = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen-test", stream: true, messages: [] }),
+    });
+    assert.match(stalled.body, /"partial":true/, "the client keeps the bytes it was given");
+
+    const strata = f.scheduler.status().engines.find((e) => e.name === "strata")!;
+    assert.equal(strata.inFlight, 0, "the stalled request no longer holds the engine");
+
+    const status = await f.request("/loader/status");
+    assert.match(status.body, /stopped responding/, "the page records why the request ended");
+
+    f.strata.chatResponder = null;
+    const swap = await f.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek", messages: [] }),
+    });
+    assert.equal(swap.status, 200, "the swap the stalled request used to block now runs");
   } finally {
     await f.close();
   }

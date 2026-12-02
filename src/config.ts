@@ -22,6 +22,7 @@ export interface PolicyConfig {
   readyTimeoutS: Record<string, number>;
   requiredMemMb: Record<string, number>;
   reclaimTimeoutS: number;
+  engineIdleTimeoutS: number;
   startRetries: number;
 }
 
@@ -459,6 +460,7 @@ export function validateConfig(raw: unknown): LoaderConfig {
     readyTimeoutS: engineNumberMap(policyRaw.ready_timeout_s, "policy.ready_timeout_s", engineNames, 1, 86400),
     requiredMemMb: engineNumberMap(policyRaw.required_mem_mb, "policy.required_mem_mb", engineNames, 0, 1 << 22),
     reclaimTimeoutS: int(policyRaw.reclaim_timeout_s ?? 120, "policy.reclaim_timeout_s", 0),
+    engineIdleTimeoutS: int(policyRaw.engine_idle_timeout_s ?? 900, "policy.engine_idle_timeout_s", 0),
     startRetries: int(policyRaw.start_retries ?? 1, "policy.start_retries", 0, 5),
   };
 

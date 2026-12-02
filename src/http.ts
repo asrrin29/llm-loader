@@ -346,7 +346,7 @@ async function handleChatCompletion(
   const model = deps.scheduler.resolveModel(asked);
   if (!model) throw new UnknownModelError(asked, deps.scheduler.modelList().map((m) => m.id));
 
-  const handle = await deps.scheduler.acquire(asked);
+  const handle = await deps.scheduler.acquire(asked, { id: requestId, requested: asked });
   const target = upstreamUrl(handle.config.baseUrl, path);
   const upstreamBody = rewriteModelBody(body, model.upstreamModel);
 
@@ -373,12 +373,24 @@ async function handleChatCompletion(
         "content-length": String(Buffer.byteLength(upstreamBody)),
       },
       dropHeaders: ["content-length", "content-type"],
+      // An engine that stops producing output must eventually give the request
+      // back. The request is what holds the engine, so a request that never ends
+      // prevents every other engine from being started.
+      idleTimeoutMs: deps.config.policy.engineIdleTimeoutS * 1000,
+      onUpstreamFailure: (reason) => {
+        if (reason !== "idle_timeout") return;
+        deps.events.unshift({
+          at: Date.now(),
+          level: "warn",
+          message: `${handle.config.name} stopped responding to request ${requestId}; the request was released`,
+        });
+      },
     });
   } finally {
     if (keepalive) clearInterval(keepalive);
     // release() is synchronous, so it belongs in finally: an upstream error must
     // never leave a phantom request holding an engine open forever.
-    deps.scheduler.release(handle.config.name);
+    deps.scheduler.release(handle.config.name, requestId);
   }
 
   if (status === -1) {

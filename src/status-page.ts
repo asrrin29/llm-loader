@@ -52,7 +52,7 @@ function bayBoard(scheduler: Scheduler): string {
         </div>
         <div class="bay-actions">${bayControls(status, e)}</div>
         <div class="bay-meta">
-          ${e.inFlight ? `<span>${e.inFlight} request${e.inFlight === 1 ? "" : "s"} in flight</span>` : ""}
+          ${describeRequests(e)}
           ${e.idleSeconds !== null ? `<span>idle ${e.idleSeconds}s</span>` : ""}
           <span class="mono">${escapeHtml(e.unit)}</span>
         </div>
@@ -60,6 +60,39 @@ function bayBoard(scheduler: Scheduler): string {
       </div>`;
     })
     .join("");
+}
+
+type EngineRow = ReturnType<Scheduler["status"]>["engines"][number];
+
+/**
+ * The requests an engine is holding, named and aged.
+ *
+ * "1 request in flight" is the symptom of an engine that will not swap, and it is
+ * not enough to act on. The name the client sent, the model it resolved to, the
+ * loader's own request id and the age together let a person decide which request
+ * to end and how, and the id matches the one on that request's log line.
+ */
+function describeRequests(e: EngineRow): string {
+  if (!e.requests.length) return "";
+  // The names come from clients, so the list is capped. The count above stays
+  // exact; only the detail is trimmed.
+  const shown = e.requests.slice(0, 8);
+  const items = shown
+    .map((r) => {
+      const label = r.requested === r.model ? r.model : `${r.requested} \u2192 ${r.model}`;
+      return `<span class="mono" title="request ${escapeHtml(r.id)}">${escapeHtml(label)} for ${humanDuration(r.seconds)}</span>`;
+    })
+    .join("");
+  const hidden = e.requests.length - shown.length;
+  const more = hidden > 0 ? `<span>${hidden} more</span>` : "";
+  return `<span>${e.requests.length} request${e.requests.length === 1 ? "" : "s"} in flight</span>${items}${more}`;
+}
+
+/** An age a person can read quickly. A request held for an hour is not "3600s". */
+function humanDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
 /**

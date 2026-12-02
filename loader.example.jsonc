@@ -85,6 +85,24 @@
     // fit.
     "reclaim_timeout_s": 120,
 
+    // How long an engine may go without producing any output before the loader
+    // gives up on its request. It measures silence, not elapsed time: a stream
+    // that keeps generating is never cut, however long it takes.
+    //
+    // This bound exists because a held request holds its engine, and one engine
+    // at a time can be loaded. An engine that accepts a request and then stops
+    // responding would otherwise keep the request open forever, and every later
+    // request for a different model would be refused until the engine is stopped
+    // by hand. A refused swap says how many requests are in flight, and the
+    // status page names them.
+    //
+    // A non-streaming request sends nothing until its answer is complete, so for
+    // one, silence is generation time. This value must exceed the longest normal
+    // generation on your models. A 262k-token prompt that is not streamed can be
+    // silent for many minutes. 0 turns the timer off, which returns the behaviour
+    // of a request that can never be released.
+    "engine_idle_timeout_s": 900,
+
     // A failed start is retried this many times before the request returns an error.
     "start_retries": 1
   },

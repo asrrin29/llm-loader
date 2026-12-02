@@ -169,6 +169,28 @@ that time:
 an engine to become ready. A timeout shorter than the load time stops an engine that was
 loading correctly. Set both from a measured load time.
 
+## A request that never ends
+
+An engine holds its memory until every request on it has finished. llm-loader never stops
+an engine mid-generation, because a request that paid for a model load should not lose its
+answer. The consequence is worth knowing: one request that never finishes holds the engine,
+and with one engine at a time loaded, every later request for a different model is refused
+with `503` and the number of requests still in flight.
+
+An engine that accepts a request and then stops producing output creates exactly that
+request. `engine_idle_timeout_s` bounds it. The default is 900 seconds. The timer measures
+silence, not elapsed time, and it resets whenever the engine sends anything, so a
+long-running generation that keeps producing tokens is never cut.
+
+Read the limit as a limit on silence, not on duration. A non-streaming request sends
+nothing until its answer is complete, so for one, silence and generation are the same
+thing. The value has to exceed the longest normal generation on your models. Set it to `0`
+to turn the bound off.
+
+The engine page names the requests it is holding: the model the client asked for, the model
+it resolved to, how long the request has been open, and the request id. The id matches the
+one on that request's log line, which is how a request is found in the journal.
+
 ## Auth
 
 llm-loader holds the engines' credentials.

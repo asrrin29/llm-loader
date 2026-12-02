@@ -21,7 +21,7 @@ contradicts the tree or the running service, trust the tree and correct the line
 Test counts are deliberately not written here: they went stale the day they were recorded.
 
 ## Next Best Action
-- the maya buttons are STILL unexplained and are a separate issue from the crash: after the user redeploys, run journalctl -u llm-loader | grep 'controls not added' while loading maya. If the reason is a 3xx with an absolute Location, following redirects is a decision to put to the user, not make silently
+- confirm with user whether the 900s default is safe for their longest non-streamed generation
 ## Decisions
 - 2026-10-28 - **Web UI passthrough: `/` passes through to the resident engine's dashboard; if nothing is
   resident it serves the loader's status page** - chosen by the user. Non-`/v1` traffic is root-passthrough to

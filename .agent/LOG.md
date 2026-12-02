@@ -269,3 +269,22 @@
 - action: fixed the crash I introduced in 3b7c442 (commit 6104282, 201 tests). The error the user saw was two views of one event: the loader died with ERR_HTTP_HEADERS_SENT at proxy.ts:481, and the client saw TransferEncodingError because the stream was cut. Cause: my gate asked 'is there a reason to refuse' and read null as 'inject', so chat-completion requests (which request no block) entered the buffering path; past MAX_INJECT_BYTES that path calls writeHead, which had already been sent by the keepalive path. Reproduced exactly with /tmp/repro.ts before the fix. Now: wantsInject is checked first and separately; a response the loader will not edit is streamed, never buffered. Skip reasons moved from debug to info (default level) and are deduplicated per origin+reason; an oversized page now reports itself. Serious finding: 200 tests passed while production crashed because the fixture hardcoded keepaliveCommentS: 0, so the crashing path was unreachable in tests. Fixture accepts it now; new test streams 9000 SSE chunks, fails against the buggy code, passes against the fix. Verified the fix over a real socket: 534890 bytes streamed, no crash.
 - next: the maya buttons are STILL unexplained and are a separate issue from the crash: after the user redeploys, run journalctl -u llm-loader | grep 'controls not added' while loading maya. If the reason is a 3xx with an absolute Location, following redirects is a decision to put to the user, not make silently
      M .agent/LOG.md
+
+## 2026-11-11T15:45:20Z
+
+- action: raised the request body cap to 100 MB (commit 3ecb806, 207 tests). The 1 MB limit was two copies of '1 << 20' as default parameters on readJsonBody and readFormOrJsonBody; now one exported constant MAX_REQUEST_BODY_BYTES. Oversized bodies now return 413 with code request_body_too_large naming the limit, instead of a 400 'could not read request body' indistinguishable from malformed JSON (new RequestBodyTooLargeError carries maxBytes). MEASURED, not guessed: a request body costs ~5x its size in RSS because the bytes, the decoded string, the parsed object and the re-encoded body exist at once - 95 MB body reached ~460 MB above a ~47 MB baseline (/tmp/mem-pipeline.mjs). That collided with the loader unit's MemoryMax=384M, which would have had systemd kill the service on a request the loader meant to accept; unit now MemoryHigh=768M MemoryMax=1G. test/source.test.ts has an invariant comparing the constant with the unit (fails against the old 384M with the numbers in the message). README gained a ## Request size section noting the coupling. Verified: new e2e test sends a ~2.5 MB prompt and asserts it arrives at the engine intact (fails with 413 against the old limit); 100 MB+1024 body gets 413.
+- next: the user must redeploy AND re-install the unit (systemctl daemon-reload) or the new 100 MB limit will OOM-kill the service at 384M; the maya buttons remain unexplained and need journalctl -u llm-loader | grep 'controls not added' while maya is loaded
+     M .agent/LOG.md
+
+## 2026-12-02T20:26:15Z
+
+- action: idle timeout for engine requests + named in-flight requests; 213 tests green
+- next: confirm with user whether the 900s default is safe for their longest non-streamed generation
+     M .agent/LOG.md
+     M .agent/STATE.md
+     M README.md
+     M loader.example.jsonc
+     M src/config.ts
+     M src/http.ts
+     M src/proxy.ts
+     M src/scheduler.ts

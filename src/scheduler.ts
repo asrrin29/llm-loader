@@ -26,6 +26,19 @@ export interface EngineHandle {
   lastError: string | null;
 }
 
+/**
+ * A request the loader is holding open against an engine. `requested` is the name
+ * the client sent, which may be an alias, and `model` is the model it resolved
+ * to. Both are kept because the operator recognises the first and acts on the
+ * second.
+ */
+export interface InFlightRequest {
+  id: string;
+  requested: string;
+  model: string;
+  startedAtMs: number;
+}
+
 export type StopOutcome =
   | { ok: true }
   | { ok: false; reason: "busy" | "memory"; detail: string };
@@ -81,7 +94,15 @@ export class Scheduler {
 
   /** Held only for lifecycle transitions, never across a request. */
   private lock: Promise<void> = Promise.resolve();
-  private inFlight = new Map<string, number>();
+  /**
+   * Requests the loader is holding, per engine. A count decides whether an engine
+   * may stop; it cannot answer the question that follows a refusal. A reader told
+   * only "1 request in flight" has no way to find the request, so each entry
+   * carries an id, the model, and the time it started.
+   */
+  private inFlight = new Map<string, Map<string, InFlightRequest>>();
+  /** Distinguishes loader-originated holds, which have no client request id. */
+  private internalSeq = 0;
   private drainWaiters: Array<() => void> = [];
   private resident: string | null = null;
 
@@ -133,7 +154,7 @@ export class Scheduler {
         readyAtMs: null,
         lastError: null,
       });
-      this.inFlight.set(cfg.name, 0);
+      this.inFlight.set(cfg.name, new Map());
     }
     for (const m of deps.config.models) this.models.set(m.id, m);
   }
@@ -152,16 +173,28 @@ export class Scheduler {
   // ---- in-flight accounting -------------------------------------------------
 
   private count(name: string): number {
-    return this.inFlight.get(name) ?? 0;
+    return this.inFlight.get(name)?.size ?? 0;
   }
 
-  private retain(name: string): void {
-    this.inFlight.set(name, this.count(name) + 1);
+  private retain(name: string, request: InFlightRequest): void {
+    const set = this.inFlight.get(name) ?? new Map<string, InFlightRequest>();
+    set.set(request.id, request);
+    this.inFlight.set(name, set);
   }
 
-  release(name: string): void {
-    this.inFlight.set(name, Math.max(0, this.count(name) - 1));
-    if (this.count(name) === 0) {
+  /**
+   * End one held request. With an id it ends that request; without one it ends
+   * the oldest, which is what a caller that has no id means by "one finished".
+   */
+  release(name: string, id?: string): void {
+    const set = this.inFlight.get(name);
+    if (!set) return;
+    if (id !== undefined) set.delete(id);
+    else {
+      const oldest = set.keys().next();
+      if (!oldest.done) set.delete(oldest.value);
+    }
+    if (set.size === 0) {
       for (const w of this.drainWaiters) w();
       this.drainWaiters = [];
     }
@@ -604,7 +637,15 @@ export class Scheduler {
    * Make the engine behind `modelId` servable, then hold a slot on it.
    * The caller MUST call release(handle.config.name) when the request finishes.
    */
-  async acquire(modelId: string): Promise<EngineHandle> {
+  /**
+   * Reserve the engine for `modelId`, starting and loading it if needed. The
+   * caller must call release() when the request ends; the engine is held until it
+   * does. `request` identifies the caller so a held request can be named.
+   */
+  async acquire(
+    modelId: string,
+    request?: { id?: string; requested: string },
+  ): Promise<EngineHandle> {
     const model = this.resolveModel(modelId);
     if (!model) throw new UnknownModelError(modelId, [...this.models.keys()]);
     const target = this.engines.get(model.engine)!;
@@ -644,7 +685,12 @@ export class Scheduler {
 
       this.resident = target.config.name;
       target.lastUsedMs = this.now();
-      this.retain(target.config.name);
+      this.retain(target.config.name, {
+        id: request?.id ?? `internal-${++this.internalSeq}`,
+        requested: request?.requested ?? model.id,
+        model: model.id,
+        startedAtMs: this.now(),
+      });
       return target;
     });
   }
@@ -851,8 +897,15 @@ export class Scheduler {
 
   /** Pre-warm a model deliberately, so the swap cost is paid on purpose. */
   async warm(modelId: string): Promise<EngineHandle> {
-    const h = await this.acquire(modelId);
-    this.release(h.config.name);
+    // A warm request is the loader's own, so it has no client id. It is still
+    // recorded, because a load started by hand holds the engine exactly as a
+    // client request does.
+    // The reservation is released by its own id. Releasing without one ends the
+    // oldest request on the engine, which would be a client's request if one
+    // happened to be in flight.
+    const id = `warm-${++this.internalSeq}`;
+    const h = await this.acquire(modelId, { id, requested: modelId });
+    this.release(h.config.name, id);
     return h;
   }
 
@@ -912,6 +965,12 @@ export class Scheduler {
         memoryFloorMb: this.config.policy.requiredMemMb[h.config.name] ?? 0,
         state: h.state,
         inFlight: this.count(h.config.name),
+        requests: [...(this.inFlight.get(h.config.name)?.values() ?? [])].map((r) => ({
+          id: r.id,
+          requested: r.requested,
+          model: r.model,
+          seconds: Math.max(0, Math.round((this.now() - r.startedAtMs) / 1000)),
+        })),
         idleSeconds: h.readyAtMs ? Math.round((this.now() - h.lastUsedMs) / 1000) : null,
         readyAtMs: h.readyAtMs,
         lastError: h.lastError,
